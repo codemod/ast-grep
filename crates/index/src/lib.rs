@@ -7,13 +7,17 @@
 
 #![deny(missing_docs)]
 
+mod document;
 mod error;
+mod format;
 mod ids;
 mod query;
 mod request;
 mod result;
 
+pub use document::{DocumentBuilder, IMMUTABLE_EDIT_ERROR, IndexedDoc, IndexedNode, ParseIdentity};
 pub use error::IndexError;
+pub use format::DocumentFormatError;
 pub use ids::{
   ContentHash, DocumentId, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, NodeOrdinal,
   RepositoryId, Snapshot, SnapshotId,

@@ -1,0 +1,236 @@
+use super::arena::{Arena, ERROR, EXTRA, FieldEntry, KindEntry, MISSING, NAMED, NONE, PackedNode};
+use super::{IndexedDoc, ParseIdentity};
+use crate::{DocumentFormatError, DocumentOrdinal};
+use ast_grep_core::source::{Doc, SgNode};
+use ast_grep_core::tree_sitter::{LanguageExt, StrDoc};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tree_sitter::Node;
+
+/// Builds a persistent document from a Tree-sitter parse.
+///
+/// Tree-sitter is used only here. The resulting [`IndexedDoc`] owns the source
+/// and packed node data and does not retain a `Tree` or parser pointers.
+pub struct DocumentBuilder<'a> {
+  identity: &'a ParseIdentity,
+  document: DocumentOrdinal,
+}
+
+impl<'a> DocumentBuilder<'a> {
+  /// Creates a builder for one primary or injected document.
+  pub const fn new(identity: &'a ParseIdentity, document: DocumentOrdinal) -> Self {
+    Self { identity, document }
+  }
+
+  /// Copies observable CST data out of an existing Tree-sitter document.
+  pub fn build<L: LanguageExt>(
+    self,
+    parsed: &StrDoc<L>,
+  ) -> Result<IndexedDoc<L>, DocumentFormatError> {
+    self.build_with_shared_source(parsed, Arc::new(parsed.get_source().clone()))
+  }
+
+  /// Builds while reusing a caller-owned source allocation.
+  ///
+  /// This supports a primary document and injected documents sharing one exact
+  /// source block. The supplied source must exactly match the parsed input.
+  pub fn build_with_shared_source<L: LanguageExt>(
+    self,
+    parsed: &StrDoc<L>,
+    source: Arc<String>,
+  ) -> Result<IndexedDoc<L>, DocumentFormatError> {
+    if source.as_str() != parsed.get_source() {
+      return Err(DocumentFormatError::InvalidData(
+        "shared source differs from parsed source",
+      ));
+    }
+    if source.len() > crate::format::MAX_SOURCE_BYTES {
+      return Err(DocumentFormatError::LimitExceeded("source bytes"));
+    }
+    if self.identity.language_key.len() > crate::format::MAX_STRING_BYTES {
+      return Err(DocumentFormatError::LimitExceeded("language key"));
+    }
+
+    let mut state = BuildState::default();
+    state.push_node(parsed.tree.root_node(), None, None)?;
+    state.finish_subtree_ends()?;
+    let newline_offsets = source
+      .bytes()
+      .enumerate()
+      .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset as u64))
+      .collect();
+    let arena = Arc::new(Arena {
+      nodes: state.nodes,
+      kinds: state.kinds,
+      fields: state.fields,
+      newline_offsets,
+    });
+
+    Ok(IndexedDoc::from_parts(
+      parsed.lang.clone(),
+      source,
+      arena,
+      self.identity.clone(),
+      self.document,
+    ))
+  }
+}
+
+#[derive(Default)]
+struct BuildState {
+  nodes: Vec<PackedNode>,
+  kinds: Vec<KindEntry>,
+  kind_ordinals: HashMap<(String, bool), u32>,
+  fields: Vec<FieldEntry>,
+  field_ordinals: HashMap<String, u32>,
+}
+
+impl BuildState {
+  fn push_node(
+    &mut self,
+    node: Node<'_>,
+    parent: Option<u32>,
+    field_name: Option<&str>,
+  ) -> Result<u32, DocumentFormatError> {
+    let ordinal = u32::try_from(self.nodes.len())
+      .map_err(|_| DocumentFormatError::LimitExceeded("node count"))?;
+    let kind = self.kind_ordinal(node.kind(), node.is_named(), node.kind_id())?;
+    let field = match field_name {
+      Some(name) => self.field_ordinal(name, node.language())?,
+      None => NONE,
+    };
+    let start = node.start_position();
+    let end = node.end_position();
+    let child_count = u32::try_from(node.child_count())
+      .map_err(|_| DocumentFormatError::LimitExceeded("child count"))?;
+    self.nodes.push(PackedNode {
+      parent_delta: parent.map_or(0, |parent| ordinal - parent),
+      subtree_end: 0,
+      first_child: NONE,
+      next_sibling: NONE,
+      previous_sibling: NONE,
+      next_observable: NONE,
+      previous_observable: NONE,
+      next_all_start: NONE,
+      previous_all_start: NONE,
+      child_count,
+      kind,
+      field,
+      start_byte: node.start_byte() as u64,
+      end_byte: node.end_byte() as u64,
+      start_row: checked_u32(start.row, "position row")?,
+      start_column: checked_u32(start.column, "position column")?,
+      end_row: checked_u32(end.row, "position row")?,
+      end_column: checked_u32(end.column, "position column")?,
+      flags: (u8::from(node.is_named()) * NAMED)
+        | (u8::from(node.is_missing()) * MISSING)
+        | (u8::from(node.is_error()) * ERROR)
+        | (u8::from(node.is_extra()) * EXTRA),
+    });
+
+    let mut previous = None;
+    let mut children = Vec::with_capacity(child_count as usize);
+    for child_index in 0..child_count {
+      let child = node
+        .child(child_index)
+        .ok_or(DocumentFormatError::InvalidData(
+          "missing Tree-sitter child",
+        ))?;
+      let child_ordinal =
+        self.push_node(child, Some(ordinal), node.field_name_for_child(child_index))?;
+      if let Some(previous) = previous {
+        self.nodes[previous as usize].next_sibling = child_ordinal;
+        self.nodes[child_ordinal as usize].previous_sibling = previous;
+      } else {
+        self.nodes[ordinal as usize].first_child = child_ordinal;
+      }
+      children.push((child, child_ordinal));
+      previous = Some(child_ordinal);
+    }
+    for (child, child_ordinal) in &children {
+      self.nodes[*child_ordinal as usize].next_observable =
+        sibling_ordinal(child.next_sibling(), &children);
+      self.nodes[*child_ordinal as usize].previous_observable =
+        sibling_ordinal(child.prev_sibling(), &children);
+      self.nodes[*child_ordinal as usize].next_all_start =
+        sibling_ordinal(SgNode::next_all(child).next(), &children);
+      self.nodes[*child_ordinal as usize].previous_all_start =
+        sibling_ordinal(SgNode::prev_all(child).next(), &children);
+    }
+    self.nodes[ordinal as usize].next_all_start =
+      sibling_ordinal(SgNode::next_all(&node).next(), &children);
+    self.nodes[ordinal as usize].previous_all_start =
+      sibling_ordinal(SgNode::prev_all(&node).next(), &children);
+    self.nodes[ordinal as usize].subtree_end = u32::try_from(self.nodes.len())
+      .map_err(|_| DocumentFormatError::LimitExceeded("node count"))?;
+    Ok(ordinal)
+  }
+
+  fn kind_ordinal(
+    &mut self,
+    name: &str,
+    named: bool,
+    runtime_id: u16,
+  ) -> Result<u32, DocumentFormatError> {
+    let key = (name.to_owned(), named);
+    if let Some(&ordinal) = self.kind_ordinals.get(&key) {
+      return Ok(ordinal);
+    }
+    let ordinal = u32::try_from(self.kinds.len())
+      .map_err(|_| DocumentFormatError::LimitExceeded("kind dictionary"))?;
+    self.kinds.push(KindEntry {
+      name: key.0.clone(),
+      named,
+      runtime_id,
+    });
+    self.kind_ordinals.insert(key, ordinal);
+    Ok(ordinal)
+  }
+
+  fn field_ordinal(
+    &mut self,
+    name: &str,
+    language: tree_sitter::LanguageRef<'_>,
+  ) -> Result<u32, DocumentFormatError> {
+    if let Some(&ordinal) = self.field_ordinals.get(name) {
+      return Ok(ordinal);
+    }
+    let runtime_id = language
+      .field_id_for_name(name)
+      .ok_or(DocumentFormatError::InvalidData(
+        "unknown Tree-sitter field",
+      ))?
+      .get();
+    let ordinal = u32::try_from(self.fields.len())
+      .map_err(|_| DocumentFormatError::LimitExceeded("field dictionary"))?;
+    self.fields.push(FieldEntry {
+      name: name.to_owned(),
+      runtime_id,
+    });
+    self.field_ordinals.insert(name.to_owned(), ordinal);
+    Ok(ordinal)
+  }
+
+  fn finish_subtree_ends(&self) -> Result<(), DocumentFormatError> {
+    if self.nodes.is_empty() || self.nodes[0].subtree_end as usize != self.nodes.len() {
+      return Err(DocumentFormatError::InvalidData(
+        "incomplete preorder arena",
+      ));
+    }
+    Ok(())
+  }
+}
+
+fn checked_u32(value: usize, label: &'static str) -> Result<u32, DocumentFormatError> {
+  u32::try_from(value).map_err(|_| DocumentFormatError::LimitExceeded(label))
+}
+
+fn sibling_ordinal(sibling: Option<Node<'_>>, children: &[(Node<'_>, u32)]) -> u32 {
+  let Some(sibling) = sibling else {
+    return NONE;
+  };
+  children
+    .iter()
+    .find_map(|(child, ordinal)| (child.id() == sibling.id()).then_some(*ordinal))
+    .unwrap_or(NONE)
+}
