@@ -179,6 +179,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ast-grep-index"
+version = "0.45.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "ast-grep-language"
 version = "0.45.1"
 dependencies = [

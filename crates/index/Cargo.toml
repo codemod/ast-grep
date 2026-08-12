@@ -1,0 +1,20 @@
+[package]
+name = "ast-grep-index"
+description = "Persistent CST indexing primitives for ast-grep"
+keywords = ["ast", "index", "search", "tree-sitter"]
+
+authors.workspace = true
+documentation.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.116"
