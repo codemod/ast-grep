@@ -6,5 +6,6 @@ mod snapshot;
 
 pub(crate) use snapshot::QueryDocumentMetadata;
 pub use snapshot::{
-  SnapshotReader, SnapshotStore, SnapshotWriter, StorageByteAccounting, StorageError,
+  SnapshotDocument, SnapshotFile, SnapshotReader, SnapshotStore, SnapshotWriter,
+  StorageByteAccounting, StorageError,
 };

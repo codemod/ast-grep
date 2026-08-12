@@ -84,6 +84,9 @@ pub enum StorageError {
   /// A present rebuildable projection failed checked decoding or completeness validation.
   #[error("invalid search projection: {0}")]
   Projection(#[from] ProjectionError),
+  /// A canonical document block is malformed or incoherent with file metadata.
+  #[error("invalid persistent document: {0}")]
+  Document(#[from] crate::DocumentFormatError),
 }
 
 impl StorageError {
@@ -264,6 +267,48 @@ impl SnapshotWriter {
   /// Returns the generation that will be assigned if this build publishes.
   pub fn generation(&self) -> u64 {
     self.base_generation() + 1
+  }
+
+  /// Returns the immutable snapshot on which this writer is based.
+  pub fn base_snapshot_id(&self) -> Option<SnapshotId> {
+    self.previous.as_ref().map(|manifest| manifest.snapshot)
+  }
+
+  /// Reuses an unchanged file's canonical blocks without reading or rewriting them.
+  ///
+  /// The old ordinal is resolved in the writer's base snapshot; the new ordinal
+  /// may differ after deletions because ordinals are snapshot-local.
+  pub fn reuse_file(
+    &mut self,
+    old_ordinal: FileOrdinal,
+    new_ordinal: FileOrdinal,
+  ) -> Result<(), StorageError> {
+    if new_ordinal.get() as usize != self.files.len() {
+      return Err(StorageError::InvalidManifest(
+        "file ordinals must be dense and ordered",
+      ));
+    }
+    let previous = self.previous.as_ref().ok_or(StorageError::InvalidManifest(
+      "cannot reuse a file without a base snapshot",
+    ))?;
+    let file = previous
+      .files
+      .get(old_ordinal.get() as usize)
+      .filter(|file| file.ordinal == old_ordinal)
+      .ok_or(StorageError::FileNotFound(old_ordinal))?;
+    self.files.push(PendingFile {
+      ordinal: new_ordinal,
+      key: file.key,
+      language: file.language.clone(),
+      content_hash: file.content_hash,
+      documents: file.documents.clone(),
+    });
+    Ok(())
+  }
+
+  /// Disables content-block reuse so a compaction copies all live data into a new pack.
+  pub fn rewrite_all_blocks(&mut self) {
+    self.reusable.clear();
   }
 
   /// Adds one file and its primary/injected persistent document blocks.
@@ -517,6 +562,68 @@ pub struct SnapshotReader {
   manifest: Arc<Manifest>,
 }
 
+/// Immutable catalog metadata for one document in a pinned snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotDocument {
+  ordinal: DocumentOrdinal,
+  language: LanguageKey,
+  encoded_bytes: u64,
+}
+
+impl SnapshotDocument {
+  /// Returns the file-local document ordinal.
+  pub const fn ordinal(&self) -> DocumentOrdinal {
+    self.ordinal
+  }
+
+  /// Returns the document language.
+  pub const fn language(&self) -> &LanguageKey {
+    &self.language
+  }
+
+  /// Returns the persistent canonical payload length.
+  pub const fn encoded_bytes(&self) -> u64 {
+    self.encoded_bytes
+  }
+}
+
+/// Immutable catalog metadata for one file in a pinned snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotFile {
+  ordinal: FileOrdinal,
+  key: FileKey,
+  language: LanguageKey,
+  content_hash: ContentHash,
+  documents: Vec<SnapshotDocument>,
+}
+
+impl SnapshotFile {
+  /// Returns the dense snapshot-local ordinal.
+  pub const fn ordinal(&self) -> FileOrdinal {
+    self.ordinal
+  }
+
+  /// Returns the catalog-assigned stable file key.
+  pub const fn key(&self) -> FileKey {
+    self.key
+  }
+
+  /// Returns the primary file language.
+  pub const fn language(&self) -> &LanguageKey {
+    &self.language
+  }
+
+  /// Returns the hash of the exact indexed source.
+  pub const fn content_hash(&self) -> ContentHash {
+    self.content_hash
+  }
+
+  /// Returns primary and injected documents in ordinal order.
+  pub fn documents(&self) -> &[SnapshotDocument] {
+    &self.documents
+  }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct QueryDocumentMetadata {
   pub(crate) file: FileOrdinal,
@@ -547,6 +654,30 @@ impl SnapshotReader {
   /// Returns the immutable manifest generation pinned by this reader.
   pub fn generation(&self) -> u64 {
     self.manifest.generation
+  }
+
+  /// Returns immutable file and document catalog metadata in ordinal order.
+  pub fn files(&self) -> Vec<SnapshotFile> {
+    self
+      .manifest
+      .files
+      .iter()
+      .map(|file| SnapshotFile {
+        ordinal: file.ordinal,
+        key: file.key,
+        language: file.language.clone(),
+        content_hash: file.content_hash,
+        documents: file
+          .documents
+          .iter()
+          .map(|document| SnapshotDocument {
+            ordinal: document.ordinal,
+            language: document.language.clone(),
+            encoded_bytes: document.byte_len,
+          })
+          .collect(),
+      })
+      .collect()
   }
 
   pub(crate) fn query_documents(&self, language: &LanguageKey) -> Vec<QueryDocumentMetadata> {
@@ -765,31 +896,35 @@ impl StorageByteAccounting {
 }
 
 struct WriterLease {
-  path: PathBuf,
+  _file: File,
 }
 
 impl WriterLease {
   fn acquire(root: &Path) -> Result<Self, StorageError> {
     let path = root.join(WRITER_LOCK);
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-      Ok(file) => file,
-      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-        return Err(StorageError::WriterBusy);
+    let mut file = OpenOptions::new()
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(false)
+      .open(path)
+      .map_err(|error| StorageError::io("open writer lease", error))?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+      if error.kind() == std::io::ErrorKind::WouldBlock {
+        StorageError::WriterBusy
+      } else {
+        StorageError::io("acquire writer lease", error)
       }
-      Err(error) => return Err(StorageError::io("acquire writer lease", error)),
-    };
+    })?;
+    file
+      .set_len(0)
+      .map_err(|error| StorageError::io("truncate writer lease", error))?;
     writeln!(file, "{}", std::process::id())
       .map_err(|error| StorageError::io("record writer lease", error))?;
     file
       .sync_all()
       .map_err(|error| StorageError::io("flush writer lease", error))?;
-    Ok(Self { path })
-  }
-}
-
-impl Drop for WriterLease {
-  fn drop(&mut self) {
-    let _ = fs::remove_file(&self.path);
+    Ok(Self { _file: file })
   }
 }
 

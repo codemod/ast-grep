@@ -7,6 +7,7 @@
 
 #![deny(missing_docs)]
 
+mod discovery;
 mod document;
 mod error;
 mod format;
@@ -16,7 +17,11 @@ mod query;
 mod request;
 mod result;
 mod storage;
+mod update;
 
+pub use discovery::{
+  DiscoveredFile, DiscoveryError, DiscoveryOptions, DiscoveryReport, DiscoverySkip, discover_files,
+};
 pub use document::{DocumentBuilder, IMMUTABLE_EDIT_ERROR, IndexedDoc, IndexedNode, ParseIdentity};
 pub use error::IndexError;
 pub use format::DocumentFormatError;
@@ -42,5 +47,10 @@ pub use result::{
   MatchCoordinates, MatchRecord, MetavariableValue, SearchItem, SearchMetrics,
 };
 pub use storage::{
-  SnapshotReader, SnapshotStore, SnapshotWriter, StorageByteAccounting, StorageError,
+  SnapshotDocument, SnapshotFile, SnapshotReader, SnapshotStore, SnapshotWriter,
+  StorageByteAccounting, StorageError,
+};
+pub use update::{
+  FileMutation, PreparedDocument, PreparedFile, UpdateBatch, apply_updates, compact_snapshot,
+  content_hash,
 };

@@ -261,6 +261,38 @@ pub(crate) fn decode<L: LanguageExt>(
   ))
 }
 
+pub(crate) struct EncodedDocumentMetadata {
+  pub(crate) document: DocumentOrdinal,
+  pub(crate) language: crate::LanguageKey,
+  pub(crate) source_hash: crate::ContentHash,
+}
+
+pub(crate) fn inspect_metadata(
+  bytes: &[u8],
+) -> Result<EncodedDocumentMetadata, DocumentFormatError> {
+  let header = Header::read(bytes)?;
+  check_limits(&header, bytes.len())?;
+  let payload = bytes
+    .get(HEADER_LEN..)
+    .ok_or(DocumentFormatError::Truncated)?;
+  if checksum::digest(payload) != header.payload_checksum {
+    return Err(DocumentFormatError::ChecksumMismatch);
+  }
+  let mut reader = Reader::new(payload);
+  let language = reader
+    .string(header.language_len as usize, "language key")?
+    .to_owned();
+  let source = reader.bytes(header.source_len as usize)?;
+  if checksum::digest(source) != header.source_hash {
+    return Err(DocumentFormatError::SourceHashMismatch);
+  }
+  Ok(EncodedDocumentMetadata {
+    document: DocumentOrdinal::new(header.document_ordinal),
+    language: crate::LanguageKey::new(language),
+    source_hash: crate::ContentHash::new(header.source_hash),
+  })
+}
+
 /// Splits a valid-format document at its exact source section for pack-level deduplication.
 ///
 /// The chunks concatenate to the original byte stream. Invalid or foreign
