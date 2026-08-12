@@ -62,11 +62,7 @@ impl FileSet {
   }
 
   fn validate(&self, snapshot: &Snapshot) -> Result<(), IndexError> {
-    validate_snapshot(self.snapshot, self.file_count, snapshot)?;
-    for ordinal in self.iter() {
-      snapshot.validate_ordinal(ordinal)?;
-    }
-    Ok(())
+    validate_snapshot(self.snapshot, self.file_count, snapshot)
   }
 
   fn contains(&self, ordinal: FileOrdinal) -> bool {

@@ -1,12 +1,14 @@
-use super::manifest::{DocumentRecord, FileRecord, MANIFEST_VERSION, Manifest, ManifestPointer};
-use super::pack::{self, PendingBlock};
+use super::manifest::{
+  BlockLocation, DocumentRecord, FileRecord, MANIFEST_VERSION, Manifest, ManifestPointer,
+};
+use super::pack::{self, StagingPack};
 use crate::format::checksum;
 use crate::{
   ContentHash, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, RepositoryId, Snapshot,
   SnapshotId,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -108,16 +110,40 @@ impl SnapshotStore {
   pub fn begin_snapshot(&self, snapshot: SnapshotId) -> Result<SnapshotWriter, StorageError> {
     let lease = WriterLease::acquire(&self.root)?;
     let previous = match self.read_pointer(CURRENT_POINTER) {
-      Ok(pointer) => Some(Arc::new(self.open_pointer(pointer)?)),
+      Ok(pointer) => Some(self.open_pointer(pointer)?),
       Err(StorageError::NoPublishedSnapshot) => None,
       Err(error) => return Err(error),
     };
     let base_generation = previous.as_ref().map_or(0, |manifest| manifest.generation);
+    let generation = base_generation
+      .checked_add(1)
+      .ok_or(StorageError::InvalidManifest(
+        "snapshot generation overflow",
+      ))?;
+    let pack_name = format!("pack-{generation}-{}.bin", snapshot.get());
+    validate_name(&pack_name)?;
+    let staging = StagingPack::create(
+      self.root.join("packs").join(format!("{pack_name}.tmp")),
+      self.root.join("packs").join(&pack_name),
+      pack_name,
+      generation,
+    )?;
+    let mut reusable = HashMap::new();
+    if let Some(previous) = &previous {
+      for file in &previous.files {
+        for document in &file.documents {
+          for block in &document.blocks {
+            reusable.entry(block.hash).or_insert_with(|| block.clone());
+          }
+        }
+      }
+    }
     Ok(SnapshotWriter {
       store: self.clone(),
       snapshot,
-      base_generation,
       previous,
+      reusable,
+      staging,
       files: Vec::new(),
       _lease: lease,
     })
@@ -216,8 +242,9 @@ impl SnapshotStore {
 pub struct SnapshotWriter {
   store: SnapshotStore,
   snapshot: SnapshotId,
-  base_generation: u64,
-  previous: Option<Arc<Manifest>>,
+  previous: Option<Manifest>,
+  reusable: HashMap<[u8; 32], BlockLocation>,
+  staging: StagingPack,
   files: Vec<PendingFile>,
   _lease: WriterLease,
 }
@@ -242,19 +269,41 @@ impl SnapshotWriter {
         "file ordinals must be dense and ordered",
       ));
     }
-    let documents: Vec<_> = documents
-      .into_iter()
-      .enumerate()
-      .map(|(expected, (ordinal, bytes))| {
-        if ordinal.get() as usize != expected {
-          return Err(StorageError::InvalidManifest(
-            "document ordinals must be dense and ordered",
-          ));
-        }
-        Ok(PendingDocument { ordinal, bytes })
-      })
-      .collect::<Result<_, _>>()?;
-    if documents.is_empty() {
+    let mut records = Vec::new();
+    for (expected, (document, bytes)) in documents.into_iter().enumerate() {
+      if document.get() as usize != expected {
+        return Err(StorageError::InvalidManifest(
+          "document ordinals must be dense and ordered",
+        ));
+      }
+      let hash = checksum::digest(&bytes);
+      let byte_len = u64::try_from(bytes.len())
+        .map_err(|_| StorageError::InvalidManifest("document is too large"))?;
+      let mut blocks = Vec::new();
+      for chunk in crate::format::storage_chunks(&bytes) {
+        let chunk_hash = checksum::digest(chunk);
+        let block = if let Some(existing) = self.reusable.get(&chunk_hash) {
+          let existing_bytes = pack::read_block(
+            &self.store.root.join("packs").join(&existing.pack),
+            existing,
+          )?;
+          if existing_bytes != chunk {
+            return Err(StorageError::HashCollision);
+          }
+          existing.clone()
+        } else {
+          self.staging.insert(chunk_hash, chunk)?
+        };
+        blocks.push(block);
+      }
+      records.push(DocumentRecord {
+        ordinal: document,
+        hash,
+        byte_len,
+        blocks,
+      });
+    }
+    if records.is_empty() {
       return Err(StorageError::InvalidManifest(
         "an indexed file must contain a document",
       ));
@@ -264,132 +313,51 @@ impl SnapshotWriter {
       key,
       language,
       content_hash,
-      documents,
+      documents: records,
     });
     Ok(())
   }
 
   /// Flushes all new blocks and publishes the complete manifest atomically.
   pub fn publish(self) -> Result<SnapshotReader, StorageError> {
-    self.publish_inner()
-  }
-
-  fn publish_inner(self) -> Result<SnapshotReader, StorageError> {
-    let generation = self
-      .base_generation
+    let base_generation = self.base_generation();
+    let generation = base_generation
       .checked_add(1)
       .ok_or(StorageError::InvalidManifest(
         "snapshot generation overflow",
       ))?;
     self.ensure_current_generation()?;
 
-    let mut reusable = HashMap::new();
     let mut known_packs = HashMap::new();
     if let Some(previous) = &self.previous {
       for pack in &previous.packs {
         known_packs.insert(pack.name.clone(), pack.clone());
       }
-      for file in &previous.files {
+    }
+    let new_pack = self.staging.finish()?;
+    if new_pack.is_some() {
+      sync_directory(&self.store.root.join("packs"))?;
+    }
+
+    let mut referenced_packs = BTreeSet::new();
+    let files: Vec<_> = self
+      .files
+      .into_iter()
+      .map(|file| {
         for document in &file.documents {
           for block in &document.blocks {
-            reusable.entry(block.hash).or_insert_with(|| block.clone());
+            referenced_packs.insert(block.pack.clone());
           }
         }
-      }
-    }
-
-    let mut pending_by_hash: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
-    let mut requested = Vec::with_capacity(self.files.len());
-    for mut file in self.files {
-      let mut documents = Vec::with_capacity(file.documents.len());
-      for document in std::mem::take(&mut file.documents) {
-        let document_hash = checksum::digest(&document.bytes);
-        let byte_len = u64::try_from(document.bytes.len())
-          .map_err(|_| StorageError::InvalidManifest("document is too large"))?;
-        let mut chunk_hashes = Vec::new();
-        for chunk in crate::format::storage_chunks(&document.bytes) {
-          let hash = checksum::digest(chunk);
-          if let Some(existing) = reusable.get(&hash) {
-            let existing_bytes = pack::read_block(
-              &self.store.root.join("packs").join(&existing.pack),
-              existing,
-            )?;
-            if existing_bytes != chunk {
-              return Err(StorageError::HashCollision);
-            }
-          } else if let Some(existing) = pending_by_hash.get(&hash) {
-            if existing.as_slice() != chunk {
-              return Err(StorageError::HashCollision);
-            }
-          } else {
-            pending_by_hash.insert(hash, chunk.to_vec());
-          }
-          chunk_hashes.push(hash);
+        FileRecord {
+          ordinal: file.ordinal,
+          key: file.key,
+          language: file.language,
+          content_hash: file.content_hash,
+          documents: file.documents,
         }
-        documents.push((document.ordinal, document_hash, byte_len, chunk_hashes));
-      }
-      requested.push((file, documents));
-    }
-
-    let mut new_locations = HashMap::new();
-    let mut new_pack = None;
-    if !pending_by_hash.is_empty() {
-      let pack_name = format!("pack-{generation}-{}.bin", self.snapshot.get());
-      validate_name(&pack_name)?;
-      let temporary = self
-        .store
-        .root
-        .join("packs")
-        .join(format!("{pack_name}.tmp"));
-      let final_path = self.store.root.join("packs").join(&pack_name);
-      if final_path.exists() {
-        return Err(StorageError::InvalidManifest("pack already exists"));
-      }
-      let blocks: Vec<_> = pending_by_hash
-        .into_iter()
-        .map(|(hash, bytes)| PendingBlock { hash, bytes })
-        .collect();
-      let (pack, locations) =
-        pack::write_pack(&temporary, &final_path, pack_name, generation, &blocks)?;
-      sync_directory(&self.store.root.join("packs"))?;
-      new_locations = locations;
-      new_pack = Some(pack);
-    }
-
-    let mut files = Vec::with_capacity(requested.len());
-    let mut referenced_packs = BTreeSet::new();
-    for (file, documents) in requested {
-      let documents = documents
-        .into_iter()
-        .map(|(ordinal, hash, byte_len, chunk_hashes)| {
-          let blocks = chunk_hashes
-            .into_iter()
-            .map(|chunk_hash| {
-              let block = new_locations
-                .get(&chunk_hash)
-                .or_else(|| reusable.get(&chunk_hash))
-                .cloned()
-                .ok_or(StorageError::InvalidManifest("block was not materialized"))?;
-              referenced_packs.insert(block.pack.clone());
-              Ok(block)
-            })
-            .collect::<Result<_, StorageError>>()?;
-          Ok(DocumentRecord {
-            ordinal,
-            hash,
-            byte_len,
-            blocks,
-          })
-        })
-        .collect::<Result<_, StorageError>>()?;
-      files.push(FileRecord {
-        ordinal: file.ordinal,
-        key: file.key,
-        language: file.language,
-        content_hash: file.content_hash,
-        documents,
-      });
-    }
+      })
+      .collect();
     if let Some(pack) = new_pack {
       known_packs.insert(pack.name.clone(), pack);
     }
@@ -414,9 +382,9 @@ impl SnapshotWriter {
     };
     validate_manifest(&self.store, &manifest)?;
     let actual_generation = self.store.current_generation()?;
-    if actual_generation != self.base_generation {
+    if actual_generation != base_generation {
       return Err(StorageError::StaleWriter {
-        expected: self.base_generation,
+        expected: base_generation,
         actual: actual_generation,
       });
     }
@@ -444,13 +412,18 @@ impl SnapshotWriter {
 
   fn ensure_current_generation(&self) -> Result<(), StorageError> {
     let actual = self.store.current_generation()?;
-    if actual != self.base_generation {
-      return Err(StorageError::StaleWriter {
-        expected: self.base_generation,
-        actual,
-      });
+    let expected = self.base_generation();
+    if actual != expected {
+      return Err(StorageError::StaleWriter { expected, actual });
     }
     Ok(())
+  }
+
+  fn base_generation(&self) -> u64 {
+    self
+      .previous
+      .as_ref()
+      .map_or(0, |manifest| manifest.generation)
   }
 }
 
@@ -535,13 +508,7 @@ struct PendingFile {
   key: FileKey,
   language: LanguageKey,
   content_hash: ContentHash,
-  documents: Vec<PendingDocument>,
-}
-
-#[derive(Debug)]
-struct PendingDocument {
-  ordinal: DocumentOrdinal,
-  bytes: Vec<u8>,
+  documents: Vec<DocumentRecord>,
 }
 
 struct WriterLease {

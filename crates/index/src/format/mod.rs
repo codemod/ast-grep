@@ -69,18 +69,23 @@ pub enum DocumentFormatError {
 }
 
 pub(crate) fn encode<L: ast_grep_core::Language>(document: &IndexedDoc<L>) -> Vec<u8> {
-  let mut payload = Vec::new();
-  payload.extend_from_slice(document.identity.language_key.as_bytes());
-  payload.extend_from_slice(document.source.as_bytes());
+  let estimated_payload = document
+    .identity
+    .language_key
+    .as_str()
+    .len()
+    .saturating_add(document.source.len())
+    .saturating_add(document.arena.nodes.len().saturating_mul(NODE_BYTES));
+  let mut output = vec![0; HEADER_LEN];
+  output.reserve(estimated_payload);
+  output.extend_from_slice(document.identity.language_key.as_str().as_bytes());
+  output.extend_from_slice(document.source.as_bytes());
   for kind in &document.arena.kinds {
-    write_string(&mut payload, &kind.name);
-    payload.push(u8::from(kind.named));
+    write_string(&mut output, &kind.name);
+    output.push(u8::from(kind.named));
   }
   for field in &document.arena.fields {
-    write_string(&mut payload, &field.name);
-  }
-  for &offset in &document.arena.newline_offsets {
-    payload.extend_from_slice(&offset.to_le_bytes());
+    write_string(&mut output, &field.name);
   }
   for node in &document.arena.nodes {
     for value in [
@@ -97,38 +102,38 @@ pub(crate) fn encode<L: ast_grep_core::Language>(document: &IndexedDoc<L>) -> Ve
       node.kind,
       node.field,
     ] {
-      payload.extend_from_slice(&value.to_le_bytes());
+      output.extend_from_slice(&value.to_le_bytes());
     }
-    payload.extend_from_slice(&node.start_byte.to_le_bytes());
-    payload.extend_from_slice(&node.end_byte.to_le_bytes());
+    output.extend_from_slice(&node.start_byte.to_le_bytes());
+    output.extend_from_slice(&node.end_byte.to_le_bytes());
     for value in [
       node.start_row,
       node.start_column,
       node.end_row,
       node.end_column,
     ] {
-      payload.extend_from_slice(&value.to_le_bytes());
+      output.extend_from_slice(&value.to_le_bytes());
     }
-    payload.push(node.flags);
+    output.push(node.flags);
   }
 
+  let payload_checksum = checksum::digest(&output[HEADER_LEN..]);
   let header = Header {
-    language_len: document.identity.language_key.len() as u32,
+    language_len: document.identity.language_key.as_str().len() as u32,
     source_len: document.source.len() as u64,
     node_count: document.arena.nodes.len() as u32,
     kind_count: document.arena.kinds.len() as u32,
     field_count: document.arena.fields.len() as u32,
-    newline_count: document.arena.newline_offsets.len() as u32,
     document_ordinal: document.document.get(),
     grammar_fingerprint: document.identity.grammar_fingerprint,
     injection_fingerprint: document.identity.injection_fingerprint,
     parser_options_fingerprint: document.identity.parser_options_fingerprint,
     source_hash: checksum::digest(document.source.as_bytes()),
-    payload_checksum: checksum::digest(&payload),
+    payload_checksum,
   };
-  let mut output = Vec::with_capacity(HEADER_LEN + payload.len());
-  header.write(&mut output);
-  output.extend_from_slice(&payload);
+  let mut header_bytes = Vec::with_capacity(HEADER_LEN);
+  header.write(&mut header_bytes);
+  output[..HEADER_LEN].copy_from_slice(&header_bytes);
   output
 }
 
@@ -149,9 +154,9 @@ pub(crate) fn decode<L: LanguageExt>(
 
   let mut reader = Reader::new(payload);
   let language_key = reader.string(header.language_len as usize, "language key")?;
-  if language_key != expected.language_key {
+  if language_key != expected.language_key.as_str() {
     return Err(DocumentFormatError::LanguageMismatch {
-      expected: expected.language_key.clone(),
+      expected: expected.language_key.as_str().to_owned(),
       actual: language_key.to_owned(),
     });
   }
@@ -214,10 +219,6 @@ pub(crate) fn decode<L: LanguageExt>(
     fields.push(FieldEntry { name, runtime_id });
   }
 
-  let mut newline_offsets = Vec::with_capacity(header.newline_count as usize);
-  for _ in 0..header.newline_count {
-    newline_offsets.push(reader.u64()?);
-  }
   let mut nodes = Vec::with_capacity(header.node_count as usize);
   for _ in 0..header.node_count {
     nodes.push(PackedNode {
@@ -246,7 +247,7 @@ pub(crate) fn decode<L: LanguageExt>(
     return Err(DocumentFormatError::InvalidData("trailing bytes"));
   }
 
-  validate_arena(&source, &nodes, &kinds, &fields, &newline_offsets)?;
+  validate_arena(&source, &nodes, &kinds, &fields)?;
   Ok(IndexedDoc::from_parts(
     lang,
     Arc::new(source),
@@ -254,7 +255,6 @@ pub(crate) fn decode<L: LanguageExt>(
       nodes,
       kinds,
       fields,
-      newline_offsets,
     }),
     expected.clone(),
     DocumentOrdinal::new(header.document_ordinal),
@@ -333,21 +333,12 @@ fn check_limits(header: &Header, total_bytes: usize) -> Result<(), DocumentForma
   if header.language_len as usize > MAX_STRING_BYTES {
     return Err(DocumentFormatError::LimitExceeded("language key"));
   }
-  if header.newline_count as usize > source_len {
-    return Err(DocumentFormatError::InvalidData(
-      "newline count exceeds source length",
-    ));
-  }
-  let newline_bytes = (header.newline_count as usize)
-    .checked_mul(8)
-    .ok_or(DocumentFormatError::LimitExceeded("declared lengths"))?;
   let node_bytes = (header.node_count as usize)
     .checked_mul(NODE_BYTES)
     .ok_or(DocumentFormatError::LimitExceeded("declared lengths"))?;
   let fixed_minimum = HEADER_LEN
     .checked_add(header.language_len as usize)
     .and_then(|size| size.checked_add(source_len))
-    .and_then(|size| size.checked_add(newline_bytes))
     .and_then(|size| size.checked_add(node_bytes))
     .ok_or(DocumentFormatError::LimitExceeded("declared lengths"))?;
   if fixed_minimum > total_bytes {
@@ -361,7 +352,6 @@ fn validate_arena(
   nodes: &[PackedNode],
   kinds: &[KindEntry],
   fields: &[FieldEntry],
-  newline_offsets: &[u64],
 ) -> Result<(), DocumentFormatError> {
   if nodes.is_empty() {
     return Err(DocumentFormatError::InvalidData("empty node arena"));
@@ -371,9 +361,6 @@ fn validate_arena(
     .enumerate()
     .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset as u64))
     .collect();
-  if newline_offsets != expected_newlines {
-    return Err(DocumentFormatError::InvalidData("invalid newline offsets"));
-  }
   if nodes[0].parent_delta != 0 || nodes[0].subtree_end as usize != nodes.len() {
     return Err(DocumentFormatError::InvalidData("invalid root topology"));
   }
@@ -406,8 +393,20 @@ fn validate_arena(
     {
       return Err(DocumentFormatError::InvalidData("invalid node range"));
     }
-    validate_position(start, node.start_row, node.start_column, newline_offsets)?;
-    validate_position(end, node.end_row, node.end_column, newline_offsets)?;
+    validate_position(
+      start,
+      node.start_row,
+      node.start_column,
+      source.len(),
+      &expected_newlines,
+    )?;
+    validate_position(
+      end,
+      node.end_row,
+      node.end_column,
+      source.len(),
+      &expected_newlines,
+    )?;
 
     let subtree_end = node.subtree_end as usize;
     if subtree_end <= ordinal || subtree_end > nodes.len() {
@@ -524,13 +523,21 @@ fn validate_position(
   offset: usize,
   row: u32,
   column: u32,
+  source_len: usize,
   newline_offsets: &[u64],
 ) -> Result<(), DocumentFormatError> {
-  let actual_row = newline_offsets.partition_point(|&newline| newline < offset as u64);
-  let line_start = actual_row
+  let row = row as usize;
+  if row > newline_offsets.len() {
+    return Err(DocumentFormatError::InvalidData("invalid node position"));
+  }
+  let line_start = row
     .checked_sub(1)
-    .map_or(0, |previous| newline_offsets[previous] as usize + 1);
-  if actual_row != row as usize || offset - line_start != column as usize {
+    .and_then(|previous| newline_offsets.get(previous))
+    .map_or(0, |newline| *newline as usize + 1);
+  let line_end = newline_offsets
+    .get(row)
+    .map_or(source_len, |newline| *newline as usize);
+  if offset < line_start || offset > line_end || offset - line_start != column as usize {
     return Err(DocumentFormatError::InvalidData("invalid node position"));
   }
   Ok(())
@@ -541,13 +548,13 @@ fn write_string(output: &mut Vec<u8>, value: &str) {
   output.extend_from_slice(value.as_bytes());
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
   bytes: &'a [u8],
   offset: usize,
 }
 
 impl<'a> Reader<'a> {
-  const fn new(bytes: &'a [u8]) -> Self {
+  pub(super) const fn new(bytes: &'a [u8]) -> Self {
     Self { bytes, offset: 0 }
   }
 
@@ -587,16 +594,20 @@ impl<'a> Reader<'a> {
     Ok(self.bytes(1)?[0])
   }
 
-  fn u32(&mut self) -> Result<u32, DocumentFormatError> {
-    Ok(u32::from_le_bytes(
-      self.bytes(4)?.try_into().expect("slice length was checked"),
-    ))
+  pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], DocumentFormatError> {
+    Ok(self.bytes(N)?.try_into().expect("slice length was checked"))
   }
 
-  fn u64(&mut self) -> Result<u64, DocumentFormatError> {
-    Ok(u64::from_le_bytes(
-      self.bytes(8)?.try_into().expect("slice length was checked"),
-    ))
+  pub(super) fn u16(&mut self) -> Result<u16, DocumentFormatError> {
+    Ok(u16::from_le_bytes(self.array()?))
+  }
+
+  pub(super) fn u32(&mut self) -> Result<u32, DocumentFormatError> {
+    Ok(u32::from_le_bytes(self.array()?))
+  }
+
+  pub(super) fn u64(&mut self) -> Result<u64, DocumentFormatError> {
+    Ok(u64::from_le_bytes(self.array()?))
   }
 
   fn is_empty(&self) -> bool {
@@ -646,7 +657,7 @@ mod tests {
     let mut root = valid_root();
     root.end_byte = 2;
     assert_eq!(
-      validate_arena("x", &[root], &kinds(), &[], &[]),
+      validate_arena("x", &[root], &kinds(), &[]),
       Err(DocumentFormatError::InvalidData("invalid node range"))
     );
   }
@@ -657,7 +668,7 @@ mod tests {
     root.child_count = 1;
     root.first_child = 1;
     assert!(matches!(
-      validate_arena("x", &[root], &kinds(), &[], &[]),
+      validate_arena("x", &[root], &kinds(), &[]),
       Err(DocumentFormatError::InvalidData(_))
     ));
   }

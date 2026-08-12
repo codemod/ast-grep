@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 pub(crate) const NONE: u32 = u32::MAX;
 
 pub(crate) const NAMED: u8 = 1 << 0;
@@ -54,13 +52,12 @@ pub(crate) struct Arena {
   pub(crate) nodes: Vec<PackedNode>,
   pub(crate) kinds: Vec<KindEntry>,
   pub(crate) fields: Vec<FieldEntry>,
-  pub(crate) newline_offsets: Vec<u64>,
 }
 
 impl Arena {
-  pub(crate) fn node(self: &Arc<Self>, ordinal: u32) -> super::IndexedNode {
+  pub(crate) fn node(&self, ordinal: u32) -> super::IndexedNode<'_> {
     super::IndexedNode {
-      arena: Arc::clone(self),
+      arena: self,
       ordinal,
     }
   }

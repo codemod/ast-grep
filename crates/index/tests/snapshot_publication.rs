@@ -266,20 +266,25 @@ fn primary_and_injected_encodings_store_their_shared_source_once() {
 
 #[test]
 fn io_failures_at_pack_and_pointer_boundaries_preserve_current() {
-  for blocked_path in ["packs/pack-2-2.bin.tmp", ".CURRENT.tmp"] {
-    let directory = tempdir().unwrap();
-    let store = SnapshotStore::open(directory.path(), RepositoryId::new(7)).unwrap();
-    let mut first = store.begin_snapshot(SnapshotId::new(1)).unwrap();
-    add_file(&mut first, 0, 1);
-    first.publish().unwrap();
+  let directory = tempdir().unwrap();
+  let store = SnapshotStore::open(directory.path(), RepositoryId::new(7)).unwrap();
+  let mut first = store.begin_snapshot(SnapshotId::new(1)).unwrap();
+  add_file(&mut first, 0, 1);
+  first.publish().unwrap();
 
-    std::fs::create_dir(directory.path().join(blocked_path)).unwrap();
-    let mut failed = store.begin_snapshot(SnapshotId::new(2)).unwrap();
-    add_file(&mut failed, 0, 2);
-    assert!(matches!(failed.publish(), Err(StorageError::Io { .. })));
-    assert_eq!(
-      store.open_latest().unwrap().snapshot().id(),
-      SnapshotId::new(1)
-    );
-  }
+  std::fs::create_dir(directory.path().join("packs/pack-2-2.bin.tmp")).unwrap();
+  assert!(matches!(
+    store.begin_snapshot(SnapshotId::new(2)),
+    Err(StorageError::Io { .. })
+  ));
+  std::fs::remove_dir(directory.path().join("packs/pack-2-2.bin.tmp")).unwrap();
+
+  let mut failed = store.begin_snapshot(SnapshotId::new(2)).unwrap();
+  add_file(&mut failed, 0, 2);
+  std::fs::create_dir(directory.path().join(".CURRENT.tmp")).unwrap();
+  assert!(matches!(failed.publish(), Err(StorageError::Io { .. })));
+  assert_eq!(
+    store.open_latest().unwrap().snapshot().id(),
+    SnapshotId::new(1)
+  );
 }

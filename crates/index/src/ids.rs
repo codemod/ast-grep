@@ -63,32 +63,14 @@ numeric_identity!(
   u32
 );
 
-/// Opaque stable identity assigned to a file by the caller or catalog.
-///
-/// A `FileKey` is deliberately neither a path nor a content hash. In
-/// particular, this crate does not define whether it survives a rename; that
-/// policy belongs to the catalog that assigns keys.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct FileKey(u128);
-
-impl FileKey {
-  /// Creates a key from its catalog-assigned value.
-  pub const fn new(value: u128) -> Self {
-    Self(value)
-  }
-
-  /// Returns the opaque catalog-assigned value.
-  pub const fn get(self) -> u128 {
-    self.0
-  }
-}
-
-impl fmt::Display for FileKey {
-  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    self.0.fmt(formatter)
-  }
-}
+numeric_identity!(
+  /// Opaque stable identity assigned to a file by the caller or catalog.
+  ///
+  /// A `FileKey` is deliberately neither a path nor a content hash. Rename
+  /// policy belongs to the catalog that assigns keys.
+  FileKey,
+  u128
+);
 
 /// Stable name of the language used to parse and query a document.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

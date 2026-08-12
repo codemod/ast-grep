@@ -6,8 +6,8 @@ use ast_grep_language::{Json, TypeScript};
 const VERSION_OFFSET: usize = 8;
 const FORMAT_FINGERPRINT_OFFSET: usize = 12;
 const SOURCE_LENGTH_OFFSET: usize = 48;
-const GRAMMAR_FINGERPRINT_OFFSET: usize = 76;
-const SOURCE_HASH_OFFSET: usize = 172;
+const GRAMMAR_FINGERPRINT_OFFSET: usize = 72;
+const SOURCE_HASH_OFFSET: usize = 168;
 
 fn identity() -> ParseIdentity {
   ParseIdentity::new("typescript", [1; 32], [2; 32], [3; 32])

@@ -47,23 +47,17 @@ impl<'a> DocumentBuilder<'a> {
     if source.len() > crate::format::MAX_SOURCE_BYTES {
       return Err(DocumentFormatError::LimitExceeded("source bytes"));
     }
-    if self.identity.language_key.len() > crate::format::MAX_STRING_BYTES {
+    if self.identity.language_key.as_str().len() > crate::format::MAX_STRING_BYTES {
       return Err(DocumentFormatError::LimitExceeded("language key"));
     }
 
     let mut state = BuildState::default();
     state.push_node(parsed.tree.root_node(), None, None)?;
     state.finish_subtree_ends()?;
-    let newline_offsets = source
-      .bytes()
-      .enumerate()
-      .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset as u64))
-      .collect();
     let arena = Arc::new(Arena {
       nodes: state.nodes,
       kinds: state.kinds,
       fields: state.fields,
-      newline_offsets,
     });
 
     Ok(IndexedDoc::from_parts(
@@ -80,7 +74,7 @@ impl<'a> DocumentBuilder<'a> {
 struct BuildState {
   nodes: Vec<PackedNode>,
   kinds: Vec<KindEntry>,
-  kind_ordinals: HashMap<(String, bool), u32>,
+  kind_ordinals: HashMap<(u16, bool), u32>,
   fields: Vec<FieldEntry>,
   field_ordinals: HashMap<String, u32>,
 }
@@ -147,20 +141,20 @@ impl BuildState {
       children.push((child, child_ordinal));
       previous = Some(child_ordinal);
     }
+    let sibling_ordinals: HashMap<_, _> = children
+      .iter()
+      .map(|(child, ordinal)| (child.id(), *ordinal))
+      .collect();
     for (child, child_ordinal) in &children {
       self.nodes[*child_ordinal as usize].next_observable =
-        sibling_ordinal(child.next_sibling(), &children);
+        sibling_ordinal(child.next_sibling(), &sibling_ordinals);
       self.nodes[*child_ordinal as usize].previous_observable =
-        sibling_ordinal(child.prev_sibling(), &children);
+        sibling_ordinal(child.prev_sibling(), &sibling_ordinals);
       self.nodes[*child_ordinal as usize].next_all_start =
-        sibling_ordinal(SgNode::next_all(child).next(), &children);
+        sibling_ordinal(SgNode::next_all(child).next(), &sibling_ordinals);
       self.nodes[*child_ordinal as usize].previous_all_start =
-        sibling_ordinal(SgNode::prev_all(child).next(), &children);
+        sibling_ordinal(SgNode::prev_all(child).next(), &sibling_ordinals);
     }
-    self.nodes[ordinal as usize].next_all_start =
-      sibling_ordinal(SgNode::next_all(&node).next(), &children);
-    self.nodes[ordinal as usize].previous_all_start =
-      sibling_ordinal(SgNode::prev_all(&node).next(), &children);
     self.nodes[ordinal as usize].subtree_end = u32::try_from(self.nodes.len())
       .map_err(|_| DocumentFormatError::LimitExceeded("node count"))?;
     Ok(ordinal)
@@ -172,14 +166,14 @@ impl BuildState {
     named: bool,
     runtime_id: u16,
   ) -> Result<u32, DocumentFormatError> {
-    let key = (name.to_owned(), named);
+    let key = (runtime_id, named);
     if let Some(&ordinal) = self.kind_ordinals.get(&key) {
       return Ok(ordinal);
     }
     let ordinal = u32::try_from(self.kinds.len())
       .map_err(|_| DocumentFormatError::LimitExceeded("kind dictionary"))?;
     self.kinds.push(KindEntry {
-      name: key.0.clone(),
+      name: name.to_owned(),
       named,
       runtime_id,
     });
@@ -225,12 +219,9 @@ fn checked_u32(value: usize, label: &'static str) -> Result<u32, DocumentFormatE
   u32::try_from(value).map_err(|_| DocumentFormatError::LimitExceeded(label))
 }
 
-fn sibling_ordinal(sibling: Option<Node<'_>>, children: &[(Node<'_>, u32)]) -> u32 {
+fn sibling_ordinal(sibling: Option<Node<'_>>, children: &HashMap<usize, u32>) -> u32 {
   let Some(sibling) = sibling else {
     return NONE;
   };
-  children
-    .iter()
-    .find_map(|(child, ordinal)| (child.id() == sibling.id()).then_some(*ordinal))
-    .unwrap_or(NONE)
+  children.get(&sibling.id()).copied().unwrap_or(NONE)
 }

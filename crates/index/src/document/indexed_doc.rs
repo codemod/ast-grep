@@ -1,7 +1,7 @@
 use super::DocumentBuilder;
 use super::arena::{Arena, ERROR, EXTRA, MISSING, NAMED, NONE};
 use crate::format;
-use crate::{DocumentFormatError, DocumentOrdinal, NodeOrdinal};
+use crate::{DocumentFormatError, DocumentOrdinal, LanguageKey, NodeOrdinal};
 use ast_grep_core::Position;
 use ast_grep_core::language::Language;
 use ast_grep_core::source::{Doc, Edit, SgNode};
@@ -19,7 +19,7 @@ pub const IMMUTABLE_EDIT_ERROR: &str = "indexed documents are immutable; rebuild
 /// whenever the corresponding configuration changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParseIdentity {
-  pub(crate) language_key: String,
+  pub(crate) language_key: LanguageKey,
   pub(crate) grammar_fingerprint: [u8; 32],
   pub(crate) injection_fingerprint: [u8; 32],
   pub(crate) parser_options_fingerprint: [u8; 32],
@@ -34,7 +34,7 @@ impl ParseIdentity {
     parser_options_fingerprint: [u8; 32],
   ) -> Self {
     Self {
-      language_key: language_key.into(),
+      language_key: LanguageKey::new(language_key),
       grammar_fingerprint,
       injection_fingerprint,
       parser_options_fingerprint,
@@ -43,7 +43,7 @@ impl ParseIdentity {
 
   /// Returns the stable language key.
   pub fn language_key(&self) -> &str {
-    &self.language_key
+    self.language_key.as_str()
   }
 
   /// Returns the caller-supplied grammar fingerprint.
@@ -142,7 +142,7 @@ impl<L: Language> IndexedDoc<L> {
 impl<L: Language> Doc for IndexedDoc<L> {
   type Source = String;
   type Lang = L;
-  type Node<'r> = IndexedNode;
+  type Node<'r> = IndexedNode<'r>;
 
   fn get_lang(&self) -> &Self::Lang {
     &self.lang
@@ -168,12 +168,12 @@ impl<L: Language> Doc for IndexedDoc<L> {
 
 /// A cloneable node handle identified by its document-local preorder ordinal.
 #[derive(Clone)]
-pub struct IndexedNode {
-  pub(crate) arena: Arc<Arena>,
+pub struct IndexedNode<'r> {
+  pub(crate) arena: &'r Arena,
   pub(crate) ordinal: u32,
 }
 
-impl IndexedNode {
+impl IndexedNode<'_> {
   fn packed(&self) -> &super::arena::PackedNode {
     &self.arena.nodes[self.ordinal as usize]
   }
@@ -188,7 +188,7 @@ impl IndexedNode {
   }
 }
 
-impl<'r> SgNode<'r> for IndexedNode {
+impl<'r> SgNode<'r> for IndexedNode<'r> {
   fn parent(&self) -> Option<Self> {
     let delta = self.packed().parent_delta;
     (delta != 0).then(|| self.with_ordinal(self.ordinal - delta))
@@ -196,7 +196,7 @@ impl<'r> SgNode<'r> for IndexedNode {
 
   fn children(&self) -> impl ExactSizeIterator<Item = Self> {
     ChildIter {
-      arena: Arc::clone(&self.arena),
+      arena: self.arena,
       next: self.packed().first_child,
       remaining: self.packed().child_count,
     }
@@ -211,7 +211,7 @@ impl<'r> SgNode<'r> for IndexedNode {
   }
 
   fn node_id(&self) -> usize {
-    let arena = Arc::as_ptr(&self.arena) as usize;
+    let arena = self.arena as *const Arena as usize;
     arena.rotate_left(17) ^ self.ordinal as usize
   }
 
@@ -238,7 +238,7 @@ impl<'r> SgNode<'r> for IndexedNode {
   }
 
   fn dfs(&self) -> impl Iterator<Item = Self> {
-    let arena = Arc::clone(&self.arena);
+    let arena = self.arena;
     let range = self.ordinal..self.packed().subtree_end;
     range.map(move |ordinal| arena.node(ordinal))
   }
@@ -255,7 +255,7 @@ impl<'r> SgNode<'r> for IndexedNode {
 
   fn next_all(&self) -> impl Iterator<Item = Self> {
     StructuralSiblingIter {
-      arena: Arc::clone(&self.arena),
+      arena: self.arena,
       next: self.packed().next_all_start,
       direction: SiblingDirection::Next,
     }
@@ -263,7 +263,7 @@ impl<'r> SgNode<'r> for IndexedNode {
 
   fn prev_all(&self) -> impl Iterator<Item = Self> {
     StructuralSiblingIter {
-      arena: Arc::clone(&self.arena),
+      arena: self.arena,
       next: self.packed().previous_all_start,
       direction: SiblingDirection::Previous,
     }
@@ -319,14 +319,14 @@ impl<'r> SgNode<'r> for IndexedNode {
   }
 }
 
-struct ChildIter {
-  arena: Arc<Arena>,
+struct ChildIter<'r> {
+  arena: &'r Arena,
   next: u32,
   remaining: u32,
 }
 
-impl Iterator for ChildIter {
-  type Item = IndexedNode;
+impl<'r> Iterator for ChildIter<'r> {
+  type Item = IndexedNode<'r>;
 
   fn next(&mut self) -> Option<Self::Item> {
     if self.remaining == 0 {
@@ -345,7 +345,7 @@ impl Iterator for ChildIter {
   }
 }
 
-impl ExactSizeIterator for ChildIter {
+impl ExactSizeIterator for ChildIter<'_> {
   fn len(&self) -> usize {
     self.remaining as usize
   }
@@ -356,14 +356,14 @@ enum SiblingDirection {
   Previous,
 }
 
-struct StructuralSiblingIter {
-  arena: Arc<Arena>,
+struct StructuralSiblingIter<'r> {
+  arena: &'r Arena,
   next: u32,
   direction: SiblingDirection,
 }
 
-impl Iterator for StructuralSiblingIter {
-  type Item = IndexedNode;
+impl<'r> Iterator for StructuralSiblingIter<'r> {
+  type Item = IndexedNode<'r>;
 
   fn next(&mut self) -> Option<Self::Item> {
     if self.next == NONE {
@@ -390,7 +390,7 @@ impl<L: Language> std::fmt::Debug for IndexedDoc<L> {
   }
 }
 
-impl std::fmt::Debug for IndexedNode {
+impl std::fmt::Debug for IndexedNode<'_> {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     formatter
       .debug_struct("IndexedNode")

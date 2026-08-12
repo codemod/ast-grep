@@ -1,11 +1,11 @@
-use super::DocumentFormatError;
+use super::{DocumentFormatError, Reader};
 
 pub(crate) const MAGIC: [u8; 8] = *b"SGCSTIDX";
 pub(crate) const VERSION: u16 = 1;
-pub(crate) const HEADER_LEN: usize = 236;
+pub(crate) const HEADER_LEN: usize = 232;
 pub(crate) const FORMAT_FINGERPRINT: [u8; 32] = [
-  0xf4, 0x1c, 0x4d, 0x51, 0x72, 0x07, 0x4e, 0x39, 0x88, 0xa6, 0xd0, 0xce, 0x77, 0x68, 0xaa, 0x13,
-  0x9d, 0x52, 0xee, 0xa9, 0x05, 0xbd, 0x2f, 0x68, 0xda, 0xc4, 0xe3, 0xfb, 0x8c, 0x54, 0x91, 0x01,
+  0xac, 0x51, 0xc9, 0x7e, 0x16, 0xdb, 0x4a, 0x01, 0x9d, 0x80, 0xc4, 0x33, 0x2f, 0xc1, 0x70, 0xb2,
+  0x3b, 0xa4, 0x18, 0x6d, 0xe9, 0x55, 0x72, 0x08, 0x81, 0xee, 0x0f, 0xd3, 0x49, 0xa7, 0x2c, 0x02,
 ];
 
 #[derive(Clone, Debug)]
@@ -15,7 +15,6 @@ pub(crate) struct Header {
   pub(crate) node_count: u32,
   pub(crate) kind_count: u32,
   pub(crate) field_count: u32,
-  pub(crate) newline_count: u32,
   pub(crate) document_ordinal: u32,
   pub(crate) grammar_fingerprint: [u8; 32],
   pub(crate) injection_fingerprint: [u8; 32],
@@ -35,7 +34,6 @@ impl Header {
     output.extend_from_slice(&self.node_count.to_le_bytes());
     output.extend_from_slice(&self.kind_count.to_le_bytes());
     output.extend_from_slice(&self.field_count.to_le_bytes());
-    output.extend_from_slice(&self.newline_count.to_le_bytes());
     output.extend_from_slice(&self.document_ordinal.to_le_bytes());
     output.extend_from_slice(&self.grammar_fingerprint);
     output.extend_from_slice(&self.injection_fingerprint);
@@ -49,7 +47,7 @@ impl Header {
     if bytes.len() < HEADER_LEN {
       return Err(DocumentFormatError::Truncated);
     }
-    let mut reader = HeaderReader::new(bytes);
+    let mut reader = Reader::new(bytes);
     if reader.array::<8>()? != MAGIC {
       return Err(DocumentFormatError::BadMagic);
     }
@@ -69,7 +67,6 @@ impl Header {
       node_count: reader.u32()?,
       kind_count: reader.u32()?,
       field_count: reader.u32()?,
-      newline_count: reader.u32()?,
       document_ordinal: reader.u32()?,
       grammar_fingerprint: reader.array()?,
       injection_fingerprint: reader.array()?,
@@ -79,43 +76,5 @@ impl Header {
     };
     debug_assert_eq!(reader.offset, HEADER_LEN);
     Ok(header)
-  }
-}
-
-struct HeaderReader<'a> {
-  bytes: &'a [u8],
-  offset: usize,
-}
-
-impl<'a> HeaderReader<'a> {
-  const fn new(bytes: &'a [u8]) -> Self {
-    Self { bytes, offset: 0 }
-  }
-
-  fn array<const N: usize>(&mut self) -> Result<[u8; N], DocumentFormatError> {
-    let end = self
-      .offset
-      .checked_add(N)
-      .ok_or(DocumentFormatError::Truncated)?;
-    let value = self
-      .bytes
-      .get(self.offset..end)
-      .ok_or(DocumentFormatError::Truncated)?
-      .try_into()
-      .expect("slice length was checked");
-    self.offset = end;
-    Ok(value)
-  }
-
-  fn u16(&mut self) -> Result<u16, DocumentFormatError> {
-    Ok(u16::from_le_bytes(self.array()?))
-  }
-
-  fn u32(&mut self) -> Result<u32, DocumentFormatError> {
-    Ok(u32::from_le_bytes(self.array()?))
-  }
-
-  fn u64(&mut self) -> Result<u64, DocumentFormatError> {
-    Ok(u64::from_le_bytes(self.array()?))
   }
 }
