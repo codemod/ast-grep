@@ -137,6 +137,17 @@ impl<L: Language> IndexedDoc<L> {
   pub fn node_count(&self) -> usize {
     self.arena.nodes.len()
   }
+
+  /// Returns a persistent node directly by its document-local preorder ordinal.
+  pub fn node_by_ordinal(&self, ordinal: NodeOrdinal) -> Option<IndexedNode<'_>> {
+    ((ordinal.get() as usize) < self.arena.nodes.len()).then(|| self.arena.node(ordinal.get()))
+  }
+
+  pub(crate) fn ordinal_for_node_id(&self, node_id: usize) -> Option<NodeOrdinal> {
+    let arena_identity = (Arc::as_ptr(&self.arena) as usize).rotate_left(17);
+    let ordinal = node_id ^ arena_identity;
+    (ordinal < self.arena.nodes.len()).then(|| NodeOrdinal::new(ordinal as u32))
+  }
 }
 
 impl<L: Language> Doc for IndexedDoc<L> {

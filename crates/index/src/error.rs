@@ -1,6 +1,6 @@
 //! Typed failures exposed by the index kernel.
 
-use crate::{FileOrdinal, SnapshotId};
+use crate::{FileOrdinal, LanguageKey, SnapshotId};
 use thiserror::Error;
 
 /// A failure produced while validating or using index domain values.
@@ -50,4 +50,17 @@ pub enum IndexError {
     /// Exclusive end offset.
     end: u32,
   },
+
+  /// A compiled plan, request, or persisted document uses another language.
+  #[error("query language mismatch: expected {expected}, found {actual}")]
+  LanguageMismatch {
+    /// Language required by the executor.
+    expected: LanguageKey,
+    /// Language supplied by the incompatible value.
+    actual: LanguageKey,
+  },
+
+  /// Persistent query execution failed after the request was accepted.
+  #[error("persistent search failed: {0}")]
+  SearchFailure(String),
 }

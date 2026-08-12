@@ -884,16 +884,29 @@ impl ProjectionIndex {
         self.following_siblings(&self.candidate_nodes(former)?, (*traversal).into())
       }
       NodeCandidates::Intersect(parts) => {
+        let mut postings = parts
+          .iter()
+          .map(|part| self.candidate_nodes(part))
+          .collect::<Result<Vec<_>, _>>()?;
+        postings.sort_by_key(NodePosting::len);
         let mut result = self.all_nodes();
-        for part in parts {
-          result = result.intersection(&self.candidate_nodes(part)?)?;
+        for posting in postings {
+          result = result.intersection(&posting)?;
+          if result.is_empty() {
+            break;
+          }
         }
         Ok(result)
       }
       NodeCandidates::Union(parts) => {
+        let mut postings = parts
+          .iter()
+          .map(|part| self.candidate_nodes(part))
+          .collect::<Result<Vec<_>, _>>()?;
+        postings.sort_by_key(NodePosting::len);
         let mut result = NodePosting(PostingSet::empty(Arc::clone(&self.node_universe)));
-        for part in parts {
-          result = result.union(&self.candidate_nodes(part)?)?;
+        for posting in postings {
+          result = result.union(&posting)?;
         }
         Ok(result)
       }

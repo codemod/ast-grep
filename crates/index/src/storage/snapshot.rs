@@ -517,6 +517,15 @@ pub struct SnapshotReader {
   manifest: Arc<Manifest>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct QueryDocumentMetadata {
+  pub(crate) file: FileOrdinal,
+  pub(crate) file_key: FileKey,
+  pub(crate) content_hash: ContentHash,
+  pub(crate) document: DocumentOrdinal,
+  pub(crate) encoded_bytes: u64,
+}
+
 impl SnapshotReader {
   fn open(store: &SnapshotStore, manifest: Manifest) -> Result<Self, StorageError> {
     validate_manifest(store, &manifest)?;
@@ -538,6 +547,36 @@ impl SnapshotReader {
   /// Returns the immutable manifest generation pinned by this reader.
   pub fn generation(&self) -> u64 {
     self.manifest.generation
+  }
+
+  pub(crate) fn query_documents(&self, language: &LanguageKey) -> Vec<QueryDocumentMetadata> {
+    self
+      .manifest
+      .files
+      .iter()
+      .flat_map(|file| {
+        file
+          .documents
+          .iter()
+          .filter(|document| &document.language == language)
+          .map(|document| QueryDocumentMetadata {
+            file: file.ordinal,
+            file_key: file.key,
+            content_hash: file.content_hash,
+            document: document.ordinal,
+            encoded_bytes: document.byte_len,
+          })
+      })
+      .collect()
+  }
+
+  pub(crate) fn projection_bytes(&self, language: &LanguageKey) -> u64 {
+    self
+      .manifest
+      .projections
+      .iter()
+      .find(|projection| projection.binding.language() == language)
+      .map_or(0, |projection| projection.block.byte_len)
   }
 
   /// Returns the number of immutable pack files referenced by this snapshot.
