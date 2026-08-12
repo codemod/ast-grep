@@ -23,7 +23,10 @@ pub use ids::{
   ContentHash, DocumentId, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, NodeOrdinal,
   RepositoryId, Snapshot, SnapshotId,
 };
-pub use query::{FileScope, FileSet};
+pub use query::{
+  CandidatePlan, CandidatePosition, CandidateRange, DocumentCandidates, FileCandidates, FileScope,
+  FileSet, NodeCandidates, RelationTraversal, compile_rule,
+};
 pub use request::{
   CancellationToken, CandidateDomain, PlanStep, ProjectionKind, SearchLimits, SearchPlan,
   SearchRequest,

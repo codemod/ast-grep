@@ -26,6 +26,7 @@ use bit_set::BitSet;
 use thiserror::Error;
 
 use super::Matcher;
+use super::inspection::{PositionInspection, RangeInspection};
 
 /// Errors that can occur when creating or using a RangeMatcher
 #[derive(Debug, Error)]
@@ -43,6 +44,19 @@ pub struct RangeMatcher {
 }
 
 impl RangeMatcher {
+  pub(crate) fn inspection(&self) -> RangeInspection {
+    RangeInspection {
+      start: PositionInspection {
+        line: self.start.line,
+        column: self.start.column,
+      },
+      end: PositionInspection {
+        line: self.end.line,
+        column: self.end.column,
+      },
+    }
+  }
+
   pub fn new(start_pos: SerializablePosition, end_pos: SerializablePosition) -> Self {
     Self {
       start: start_pos,

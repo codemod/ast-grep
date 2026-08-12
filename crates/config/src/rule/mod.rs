@@ -1,4 +1,5 @@
 mod deserialize_env;
+pub(crate) mod inspection;
 mod nth_child;
 mod parameterized_util;
 mod range;
@@ -8,6 +9,10 @@ mod selector;
 mod stop_by;
 
 pub use deserialize_env::{DeserializeEnv, SerializableGlobalRule};
+pub use inspection::{
+  NthChildInspection, PositionInspection, RangeInspection, RelationInspection, RuleCoreInspection,
+  RuleInspection, StopByInspection,
+};
 pub use parameterized_util::ParameterizedUtilError;
 use parameterized_util::{SerializableUtilityCall, deserialize_utility_call_matches};
 pub use relational_rule::Relation;

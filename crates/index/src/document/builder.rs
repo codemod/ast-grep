@@ -155,6 +155,14 @@ impl BuildState {
       self.nodes[*child_ordinal as usize].previous_all_start =
         sibling_ordinal(SgNode::prev_all(child).next(), &sibling_ordinals);
     }
+    // Tree-sitter defines root `next_all`/`prev_all` through a cursor on the
+    // root itself, so it can expose root children despite having no parent.
+    if parent.is_none() {
+      self.nodes[ordinal as usize].next_all_start =
+        sibling_ordinal(SgNode::next_all(&node).next(), &sibling_ordinals);
+      self.nodes[ordinal as usize].previous_all_start =
+        sibling_ordinal(SgNode::prev_all(&node).next(), &sibling_ordinals);
+    }
     self.nodes[ordinal as usize].subtree_end = u32::try_from(self.nodes.len())
       .map_err(|_| DocumentFormatError::LimitExceeded("node count"))?;
     Ok(ordinal)

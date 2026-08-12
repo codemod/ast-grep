@@ -1,0 +1,166 @@
+//! Domain-typed, conservative candidate-set algebra.
+
+use crate::LanguageKey;
+use ast_grep_config::RuleCore;
+
+/// Candidate expression over snapshot-local files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum FileCandidates {
+  /// Every file in the active scope.
+  All,
+  /// No files, used only when impossibility has been proven independently.
+  None,
+  /// An uninspectable file predicate, semantically equivalent to [`Self::All`].
+  Unknown,
+  /// Files whose exact source contains this required literal.
+  RequiredText(String),
+  /// Intersection of conservative file supersets.
+  Intersect(Vec<FileCandidates>),
+  /// Union of conservative file supersets.
+  Union(Vec<FileCandidates>),
+}
+
+/// Candidate expression over file-local indexed documents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DocumentCandidates {
+  /// Every document belonging to files in the active scope.
+  All,
+  /// No documents, used only when impossibility has been proven independently.
+  None,
+  /// An uninspectable document predicate, semantically equivalent to [`Self::All`].
+  Unknown,
+  /// Monotone lifting of file candidates to all documents in those files.
+  FromFiles(Box<FileCandidates>),
+  /// Intersection of conservative document supersets.
+  Intersect(Vec<DocumentCandidates>),
+  /// Union of conservative document supersets.
+  Union(Vec<DocumentCandidates>),
+}
+
+/// Candidate expression over document-local preorder nodes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum NodeCandidates {
+  /// Every node in candidate documents.
+  All,
+  /// No nodes, used only when impossibility has been proven independently.
+  None,
+  /// An uninspectable node predicate, semantically equivalent to [`Self::All`].
+  Unknown,
+  /// Monotone lifting of document candidates to all their nodes.
+  FromDocuments(Box<DocumentCandidates>),
+  /// Nodes having one exact language-local kind identifier.
+  Kind(u16),
+  /// Nodes having an exact source range.
+  Range(CandidateRange),
+  /// Nodes satisfying a sibling-position expression.
+  NthChild {
+    /// Coefficient A in `An+B`.
+    step_size: i32,
+    /// Offset B in `An+B`.
+    offset: i32,
+    /// Optional conservative candidates for the sibling-counting rule.
+    ///
+    /// This is present only in inspection-oriented IR. Candidate compilation
+    /// currently widens `nthChild` with `ofRule` to [`Self::All`] because
+    /// counting a superset of sibling matches is not position-monotone.
+    of_rule: Option<Box<NodeCandidates>>,
+    /// Whether positions are counted from the end.
+    reverse: bool,
+  },
+  /// Nodes inside a conservative set of matching ancestors.
+  Inside {
+    /// Conservative candidates for the required ancestor.
+    outer: Box<NodeCandidates>,
+    /// Safe traversal breadth derived from `stopBy`.
+    traversal: RelationTraversal,
+    /// Optional exact field identifier. Omitting it only widens candidates.
+    field_id: Option<u16>,
+  },
+  /// Nodes having a conservative set of matching descendants.
+  Has {
+    /// Conservative candidates for the required descendant.
+    inner: Box<NodeCandidates>,
+    /// Safe traversal breadth derived from `stopBy`.
+    traversal: RelationTraversal,
+    /// Optional exact field identifier. Omitting it only widens candidates.
+    field_id: Option<u16>,
+  },
+  /// Nodes with a later sibling in the conservative related-node set.
+  Precedes {
+    /// Conservative candidates for the later sibling.
+    later: Box<NodeCandidates>,
+    /// Safe traversal breadth derived from `stopBy`.
+    traversal: RelationTraversal,
+  },
+  /// Nodes with a former sibling in the conservative related-node set.
+  Follows {
+    /// Conservative candidates for the former sibling.
+    former: Box<NodeCandidates>,
+    /// Safe traversal breadth derived from `stopBy`.
+    traversal: RelationTraversal,
+  },
+  /// Intersection of conservative node supersets.
+  Intersect(Vec<NodeCandidates>),
+  /// Union of conservative node supersets.
+  Union(Vec<NodeCandidates>),
+}
+
+/// Safe relation traversal used during candidate expansion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelationTraversal {
+  /// Only the immediate parent, child, or sibling can satisfy the relation.
+  Neighbor,
+  /// Traverse the full structural direction and leave exact stopping to verification.
+  Unbounded,
+}
+
+/// Exact zero-based source position used by a range candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidatePosition {
+  /// Zero-based line number.
+  pub line: usize,
+  /// Optional zero-based character column.
+  pub column: Option<usize>,
+}
+
+/// Exact source range used by a node candidate predicate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateRange {
+  /// Inclusive required start position.
+  pub start: CandidatePosition,
+  /// Exclusive required end position.
+  pub end: CandidatePosition,
+}
+
+/// A language-bound candidate plan paired with its unchanged exact verifier.
+pub struct CandidatePlan<'rule> {
+  pub(crate) language: LanguageKey,
+  pub(crate) candidates: NodeCandidates,
+  pub(crate) verifier: &'rule RuleCore,
+  pub(crate) verifier_has_constraints: bool,
+}
+
+impl CandidatePlan<'_> {
+  /// Returns the stable language key used to compile this plan.
+  pub const fn language(&self) -> &LanguageKey {
+    &self.language
+  }
+
+  /// Returns the conservative root-node candidate expression.
+  pub const fn candidates(&self) -> &NodeCandidates {
+    &self.candidates
+  }
+
+  /// Returns the exact matcher that must verify every candidate.
+  pub const fn verifier(&self) -> &RuleCore {
+    self.verifier
+  }
+
+  /// Returns whether metavariable constraints remain on the exact verifier.
+  pub const fn verifier_has_constraints(&self) -> bool {
+    self.verifier_has_constraints
+  }
+}

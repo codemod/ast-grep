@@ -1,0 +1,224 @@
+//! Read-only, owned rule shapes for conservative query planning.
+
+use super::Rule;
+use ast_grep_core::matcher::PatternNode;
+use ast_grep_core::{MatchStrictness, Matcher, Pattern};
+
+/// A normalized rule shape that exposes only immutable planning information.
+///
+/// The exact matcher remains [`crate::RuleCore`]. Consumers must interpret
+/// [`RuleInspection::Unknown`] as an unbounded candidate universe.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RuleInspection {
+  /// A structural pattern with safe root-kind and required-text hints.
+  Pattern {
+    /// The root kind required by the pattern, when one is known.
+    kind_id: Option<u16>,
+    /// A literal that every exact match contains, when one is known.
+    fixed_string: Option<String>,
+  },
+  /// An exact tree-sitter kind identifier.
+  Kind {
+    /// The language-local tree-sitter kind identifier.
+    kind_id: u16,
+  },
+  /// A regex whose private compiled representation has no exposed sound atom.
+  Regex,
+  /// A sibling-position predicate.
+  NthChild(NthChildInspection),
+  /// An exact source-position predicate.
+  Range(RangeInspection),
+  /// An ancestor predicate.
+  Inside(RelationInspection),
+  /// A descendant predicate.
+  Has(RelationInspection),
+  /// A following-sibling predicate.
+  Precedes(RelationInspection),
+  /// A preceding-sibling predicate.
+  Follows(RelationInspection),
+  /// A conjunction of normalized rules.
+  All(Vec<RuleInspection>),
+  /// A disjunction of normalized rules.
+  Any(Vec<RuleInspection>),
+  /// A negative rule. Candidate planners must not narrow from this variant.
+  Not(Box<RuleInspection>),
+  /// An opaque or programmatic matcher that must widen to the universe.
+  Unknown,
+}
+
+/// Read-only normalized shape of an `nthChild` predicate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NthChildInspection {
+  /// Coefficient A in the CSS-style `An+B` expression.
+  pub step_size: i32,
+  /// Offset B in the CSS-style `An+B` expression.
+  pub offset: i32,
+  /// Optional rule used to select counted siblings.
+  pub of_rule: Option<Box<RuleInspection>>,
+  /// Whether sibling positions are counted from the end.
+  pub reverse: bool,
+}
+
+/// A zero-based source position used by normalized range inspection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionInspection {
+  /// Zero-based line number.
+  pub line: usize,
+  /// Optional zero-based character column.
+  pub column: Option<usize>,
+}
+
+/// Read-only normalized shape of an exact range predicate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RangeInspection {
+  /// Inclusive start position required by the matcher.
+  pub start: PositionInspection,
+  /// Exclusive end position required by the matcher.
+  pub end: PositionInspection,
+}
+
+/// Read-only normalized shape shared by relational predicates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationInspection {
+  /// The related node rule.
+  pub rule: Box<RuleInspection>,
+  /// How far the relation may traverse.
+  pub stop_by: StopByInspection,
+  /// Language-local field identifier, when the relation is field-constrained.
+  pub field_id: Option<u16>,
+}
+
+/// Read-only normalized shape of relation stopping behavior.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum StopByInspection {
+  /// Inspect only the immediate neighbor.
+  Neighbor,
+  /// Inspect every applicable ancestor, descendant, or sibling.
+  End,
+  /// Stop after visiting a node that exactly matches this rule.
+  ///
+  /// Candidate planners may inspect the rule for explanation, but must not use
+  /// it to stop early unless that optimization has its own soundness proof.
+  Rule(Box<RuleInspection>),
+}
+
+/// Owned normalized inspection of a complete exact rule core.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleCoreInspection {
+  rule: RuleInspection,
+  has_constraints: bool,
+}
+
+impl RuleCoreInspection {
+  pub(crate) fn new(rule: RuleInspection, has_constraints: bool) -> Self {
+    Self {
+      rule,
+      has_constraints,
+    }
+  }
+
+  /// Returns the normalized root rule.
+  pub const fn rule(&self) -> &RuleInspection {
+    &self.rule
+  }
+
+  /// Returns whether exact metavariable constraints remain verifier-only.
+  pub const fn has_constraints(&self) -> bool {
+    self.has_constraints
+  }
+}
+
+pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
+  match rule {
+    Rule::Pattern(pattern) => RuleInspection::Pattern {
+      kind_id: one_potential_kind(pattern),
+      fixed_string: required_pattern_text(pattern),
+    },
+    Rule::Kind(kind) => one_potential_kind(kind)
+      .map(|kind_id| RuleInspection::Kind { kind_id })
+      .unwrap_or(RuleInspection::Unknown),
+    Rule::Regex(_) => RuleInspection::Regex,
+    Rule::NthChild(nth_child) => RuleInspection::NthChild(nth_child.inspection()),
+    Rule::Range(range) => RuleInspection::Range(range.inspection()),
+    Rule::Inside(inside) => RuleInspection::Inside(inside.inspection()),
+    Rule::Has(has) => RuleInspection::Has(has.inspection()),
+    Rule::Precedes(precedes) => RuleInspection::Precedes(precedes.inspection()),
+    Rule::Follows(follows) => RuleInspection::Follows(follows.inspection()),
+    Rule::All(all) => normalize_all(all.inner().iter().map(inspect_rule).collect()),
+    Rule::Any(any) => normalize_any(any.inner().iter().map(inspect_rule).collect()),
+    Rule::Not(not) => RuleInspection::Not(Box::new(inspect_rule(not.inner()))),
+    Rule::Matches(referent) => referent.inspection(),
+  }
+}
+
+fn normalize_all(rules: Vec<RuleInspection>) -> RuleInspection {
+  let mut normalized = Vec::with_capacity(rules.len());
+  for rule in rules {
+    match rule {
+      RuleInspection::All(inner) => normalized.extend(inner),
+      rule => normalized.push(rule),
+    }
+  }
+  if normalized.len() == 1 {
+    normalized.pop().expect("length was checked")
+  } else {
+    RuleInspection::All(normalized)
+  }
+}
+
+fn normalize_any(rules: Vec<RuleInspection>) -> RuleInspection {
+  let mut normalized = Vec::with_capacity(rules.len());
+  for rule in rules {
+    match rule {
+      RuleInspection::Any(inner) => normalized.extend(inner),
+      rule => normalized.push(rule),
+    }
+  }
+  if normalized.len() == 1 {
+    normalized.pop().expect("length was checked")
+  } else {
+    RuleInspection::Any(normalized)
+  }
+}
+
+fn one_potential_kind(matcher: &impl Matcher) -> Option<u16> {
+  let potential_kinds = matcher.potential_kinds()?;
+  let mut kinds = potential_kinds.iter();
+  let kind = u16::try_from(kinds.next()?).ok()?;
+  kinds.next().is_none().then_some(kind)
+}
+
+fn nonempty(value: String) -> Option<String> {
+  (!value.is_empty()).then_some(value)
+}
+
+fn required_pattern_text(pattern: &Pattern) -> Option<String> {
+  match &pattern.strictness {
+    MatchStrictness::Cst | MatchStrictness::Smart | MatchStrictness::Template => {
+      nonempty(pattern.fixed_string().into_owned())
+    }
+    MatchStrictness::Ast => named_fixed_string(&pattern.node).map(ToOwned::to_owned),
+    // Relaxed matching may ignore both anonymous terminals and comments. The
+    // normalized pattern tree does not retain a language-neutral comment flag,
+    // so no text atom is proven required. Signature ignores terminal text.
+    MatchStrictness::Relaxed | MatchStrictness::Signature => None,
+  }
+}
+
+fn named_fixed_string(pattern: &PatternNode) -> Option<&str> {
+  match pattern {
+    PatternNode::MetaVar { .. } => None,
+    PatternNode::Terminal {
+      text,
+      is_named: true,
+      ..
+    } => Some(text),
+    PatternNode::Terminal { .. } => None,
+    PatternNode::Internal { children, .. } => children
+      .iter()
+      .filter_map(named_fixed_string)
+      .max_by_key(|text| text.len()),
+  }
+}

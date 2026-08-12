@@ -1,7 +1,7 @@
 use crate::DeserializeEnv;
 use crate::check_var::{CheckHint, check_rule_with_hint};
-use crate::rule::Rule;
 use crate::rule::referent_rule::RuleRegistration;
+use crate::rule::{Rule, RuleCoreInspection};
 use crate::rule::{RuleSerializeError, SerializableRule};
 use crate::transform::{Transform, TransformError, Transformation};
 
@@ -155,6 +155,18 @@ impl RuleCore {
 
   pub fn get_env<L: Language>(&self, lang: L) -> DeserializeEnv<L> {
     DeserializeEnv::from_registration(lang, self.registration.clone())
+  }
+
+  /// Returns an owned, read-only rule shape for conservative candidate planning.
+  ///
+  /// Utility references are expanded when their resolved matcher is available.
+  /// Metavariable constraints remain attached only to this exact verifier and
+  /// are deliberately not exposed as candidate filters.
+  pub fn inspect(&self) -> RuleCoreInspection {
+    RuleCoreInspection::new(
+      crate::rule::inspection::inspect_rule(&self.rule),
+      !self.constraints.is_empty(),
+    )
   }
 
   /// Get the meta variables that have real ast node matches

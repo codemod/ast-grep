@@ -1,4 +1,5 @@
 use super::deserialize_env::DeserializeEnv;
+use super::inspection::{StopByInspection, inspect_rule};
 use crate::rule::{Rule, RuleSerializeError, SerializableRule};
 
 use ast_grep_core::language::Language;
@@ -110,6 +111,14 @@ pub enum StopBy {
 }
 
 impl StopBy {
+  pub(crate) fn inspection(&self) -> StopByInspection {
+    match self {
+      StopBy::Neighbor => StopByInspection::Neighbor,
+      StopBy::End => StopByInspection::End,
+      StopBy::Rule(rule) => StopByInspection::Rule(Box::new(inspect_rule(rule))),
+    }
+  }
+
   pub(crate) fn try_from<L: Language>(
     relation: SerializableStopBy,
     env: &DeserializeEnv<L>,

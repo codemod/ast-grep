@@ -13,6 +13,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+ast-grep-config.workspace = true
 ast-grep-core.workspace = true
 serde.workspace = true
 serde_json = "1.0.116"

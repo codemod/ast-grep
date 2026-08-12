@@ -1,3 +1,4 @@
+use super::inspection::{RuleInspection, inspect_rule};
 use super::parameterized_util::{
   GlobalTemplate, match_bound_rule, match_parameterized_referent, parameterized_potential_kinds,
   verify_parameterized_referent,
@@ -246,6 +247,16 @@ pub struct ReferentRule {
 }
 
 impl ReferentRule {
+  pub(crate) fn inspection(&self) -> RuleInspection {
+    match &self.format {
+      ReferentFormat::Param | ReferentFormat::Args(_) => RuleInspection::Unknown,
+      ReferentFormat::IdRef => self
+        .eval_local(inspect_rule)
+        .or_else(|| self.eval_global(|rule| rule.inspect().rule().clone()))
+        .unwrap_or(RuleInspection::Unknown),
+    }
+  }
+
   pub fn try_new(
     rule_id: String,
     registration: &RuleRegistration,

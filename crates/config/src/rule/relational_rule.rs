@@ -1,4 +1,5 @@
 use super::deserialize_env::DeserializeEnv;
+use super::inspection::{RelationInspection, inspect_rule};
 use super::stop_by::{SerializableStopBy, StopBy};
 use crate::rule::{Rule, RuleSerializeError, SerializableRule};
 use ast_grep_core::language::Language;
@@ -42,6 +43,14 @@ pub struct Inside {
   stop_by: StopBy,
 }
 impl Inside {
+  pub(crate) fn inspection(&self) -> RelationInspection {
+    RelationInspection {
+      rule: Box::new(inspect_rule(&self.outer)),
+      stop_by: self.stop_by.inspection(),
+      field_id: self.field,
+    }
+  }
+
   pub(crate) fn rule(rule: Rule) -> Self {
     Self {
       outer: rule,
@@ -116,6 +125,14 @@ pub struct Has {
   field: Option<u16>,
 }
 impl Has {
+  pub(crate) fn inspection(&self) -> RelationInspection {
+    RelationInspection {
+      rule: Box::new(inspect_rule(&self.inner)),
+      stop_by: self.stop_by.inspection(),
+      field_id: self.field,
+    }
+  }
+
   pub(crate) fn rule(rule: Rule) -> Self {
     Self {
       inner: rule,
@@ -211,6 +228,14 @@ pub struct Precedes {
   stop_by: StopBy,
 }
 impl Precedes {
+  pub(crate) fn inspection(&self) -> RelationInspection {
+    RelationInspection {
+      rule: Box::new(inspect_rule(&self.later)),
+      stop_by: self.stop_by.inspection(),
+      field_id: None,
+    }
+  }
+
   pub fn try_new<L: Language>(
     relation: Relation,
     env: &DeserializeEnv<L>,
@@ -256,6 +281,14 @@ pub struct Follows {
   stop_by: StopBy,
 }
 impl Follows {
+  pub(crate) fn inspection(&self) -> RelationInspection {
+    RelationInspection {
+      rule: Box::new(inspect_rule(&self.former)),
+      stop_by: self.stop_by.inspection(),
+      field_id: None,
+    }
+  }
+
   pub(crate) fn rule(rule: Rule) -> Self {
     Self {
       former: rule,

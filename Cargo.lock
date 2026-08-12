@@ -182,6 +182,7 @@ dependencies = [
 name = "ast-grep-index"
 version = "0.45.1"
 dependencies = [
+ "ast-grep-config",
  "ast-grep-core",
  "ast-grep-language",
  "serde",

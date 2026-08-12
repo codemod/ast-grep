@@ -1,3 +1,4 @@
+use super::inspection::{NthChildInspection, inspect_rule};
 use super::{DeserializeEnv, Rule, RuleSerializeError, SerializableRule};
 
 use ast_grep_core::language::Language;
@@ -177,6 +178,15 @@ pub struct NthChild {
 }
 
 impl NthChild {
+  pub(crate) fn inspection(&self) -> NthChildInspection {
+    NthChildInspection {
+      step_size: self.position.step_size,
+      offset: self.position.offset,
+      of_rule: self.of_rule.as_deref().map(inspect_rule).map(Box::new),
+      reverse: self.reverse,
+    }
+  }
+
   pub(crate) fn try_parse(text: &str, reverse: bool) -> Result<Self, NthChildError> {
     let simple = NthChildSimple::Functional(text.to_string());
     Ok(NthChild {
