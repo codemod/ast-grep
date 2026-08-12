@@ -424,7 +424,7 @@ impl SnapshotWriter {
         "duplicate language projection",
       ));
     }
-    let bytes = projection.encode();
+    let bytes = projection.try_encode()?;
     let hash = checksum::digest(&bytes);
     let block = self.staging.insert(hash, &bytes)?;
     self.projections.push(PendingProjection {

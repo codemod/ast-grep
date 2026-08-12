@@ -529,7 +529,21 @@ impl ProjectionIndex {
 
   /// Encodes a deterministic, checksummed projection block.
   pub fn encode(&self) -> Vec<u8> {
+    self
+      .try_encode()
+      .expect("projection exceeds the persistent codec limit")
+  }
+
+  /// Encodes a projection only if it is small enough to be reopened safely.
+  pub fn try_encode(&self) -> Result<Vec<u8>, ProjectionError> {
+    self.encode_with_limit(MAX_PROJECTION_BYTES)
+  }
+
+  fn encode_with_limit(&self, max_payload_bytes: usize) -> Result<Vec<u8>, ProjectionError> {
     let payload = encode_payload(&self.payload);
+    if payload.len() > max_payload_bytes {
+      return Err(ProjectionError::LimitExceeded);
+    }
     let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
     encoded.extend_from_slice(MAGIC);
     encoded.extend_from_slice(&CODEC_VERSION.to_le_bytes());
@@ -537,7 +551,7 @@ impl ProjectionIndex {
     encoded.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     encoded.extend_from_slice(&checksum::digest(&payload));
     encoded.extend_from_slice(&payload);
-    encoded
+    Ok(encoded)
   }
 
   /// Returns the snapshot/generation/language/coverage binding.
@@ -552,7 +566,8 @@ impl ProjectionIndex {
 
   /// Returns the standalone encoded payload size for storage accounting.
   pub fn encoded_bytes(&self) -> u64 {
-    self.encode().len() as u64
+    let payload_bytes = encode_payload(&self.payload).len();
+    u64::try_from(HEADER_LEN.saturating_add(payload_bytes)).unwrap_or(u64::MAX)
   }
 
   /// Returns all files in the projection domain.
@@ -1440,6 +1455,18 @@ mod tests {
 
     assert_eq!(
       ProjectionIndex::decode(&encoded).unwrap_err(),
+      ProjectionError::LimitExceeded
+    );
+  }
+
+  #[test]
+  fn checked_binary_codec_rejects_payloads_too_large_to_reopen() {
+    let projection = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"))
+      .finish()
+      .unwrap();
+
+    assert_eq!(
+      projection.encode_with_limit(0).unwrap_err(),
       ProjectionError::LimitExceeded
     );
   }
