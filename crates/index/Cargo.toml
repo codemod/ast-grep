@@ -25,3 +25,7 @@ tree-sitter.workspace = true
 [dev-dependencies]
 ast-grep-language.workspace = true
 tempfile = "3.10.1"
+
+[[bench]]
+name = "repository"
+harness = false

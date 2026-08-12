@@ -16,6 +16,7 @@ mod index;
 mod query;
 mod request;
 mod result;
+mod rewrite;
 mod storage;
 mod update;
 
@@ -46,6 +47,7 @@ pub use result::{
   ByteRange, CaptureRecord, CompletionStatus, CompletionSummary, LabelRecord, LimitKind,
   MatchCoordinates, MatchRecord, MetavariableValue, SearchItem, SearchMetrics,
 };
+pub use rewrite::{RewritePreflightError, with_revalidated_match};
 pub use storage::{
   SnapshotDocument, SnapshotFile, SnapshotReader, SnapshotStore, SnapshotWriter,
   StorageByteAccounting, StorageError,
