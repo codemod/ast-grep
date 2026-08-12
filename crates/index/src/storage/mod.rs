@@ -4,4 +4,6 @@ mod manifest;
 mod pack;
 mod snapshot;
 
-pub use snapshot::{SnapshotReader, SnapshotStore, SnapshotWriter, StorageError};
+pub use snapshot::{
+  SnapshotReader, SnapshotStore, SnapshotWriter, StorageByteAccounting, StorageError,
+};

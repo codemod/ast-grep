@@ -1,9 +1,10 @@
+use crate::ProjectionBinding;
 use crate::{
   ContentHash, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, RepositoryId, SnapshotId,
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MANIFEST_VERSION: u16 = 1;
+pub(crate) const MANIFEST_VERSION: u16 = 2;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Manifest {
@@ -13,6 +14,8 @@ pub(crate) struct Manifest {
   pub(crate) generation: u64,
   pub(crate) files: Vec<FileRecord>,
   pub(crate) packs: Vec<PackRecord>,
+  #[serde(default)]
+  pub(crate) projections: Vec<ProjectionRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -27,6 +30,7 @@ pub(crate) struct FileRecord {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct DocumentRecord {
   pub(crate) ordinal: DocumentOrdinal,
+  pub(crate) language: LanguageKey,
   pub(crate) hash: [u8; 32],
   pub(crate) byte_len: u64,
   pub(crate) blocks: Vec<BlockLocation>,
@@ -46,6 +50,12 @@ pub(crate) struct BlockLocation {
   pub(crate) pack: String,
   pub(crate) offset: u64,
   pub(crate) byte_len: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ProjectionRecord {
+  pub(crate) binding: ProjectionBinding,
+  pub(crate) block: BlockLocation,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

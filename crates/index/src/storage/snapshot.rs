@@ -1,11 +1,12 @@
 use super::manifest::{
   BlockLocation, DocumentRecord, FileRecord, MANIFEST_VERSION, Manifest, ManifestPointer,
+  ProjectionRecord,
 };
 use super::pack::{self, StagingPack};
 use crate::format::checksum;
 use crate::{
-  ContentHash, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, RepositoryId, Snapshot,
-  SnapshotId,
+  ContentHash, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, ProjectionAvailability,
+  ProjectionError, ProjectionIndex, RepositoryId, Snapshot, SnapshotId,
 };
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -80,6 +81,9 @@ pub enum StorageError {
     /// Document that was searched.
     document: DocumentOrdinal,
   },
+  /// A present rebuildable projection failed checked decoding or completeness validation.
+  #[error("invalid search projection: {0}")]
+  Projection(#[from] ProjectionError),
 }
 
 impl StorageError {
@@ -145,6 +149,7 @@ impl SnapshotStore {
       reusable,
       staging,
       files: Vec::new(),
+      projections: Vec::new(),
       _lease: lease,
     })
   }
@@ -246,10 +251,21 @@ pub struct SnapshotWriter {
   reusable: HashMap<[u8; 32], BlockLocation>,
   staging: StagingPack,
   files: Vec<PendingFile>,
+  projections: Vec<PendingProjection>,
   _lease: WriterLease,
 }
 
 impl SnapshotWriter {
+  /// Returns the snapshot identity being built.
+  pub const fn snapshot_id(&self) -> SnapshotId {
+    self.snapshot
+  }
+
+  /// Returns the generation that will be assigned if this build publishes.
+  pub fn generation(&self) -> u64 {
+    self.base_generation() + 1
+  }
+
   /// Adds one file and its primary/injected persistent document blocks.
   ///
   /// File and document ordinals must be dense and supplied in ascending order.
@@ -264,13 +280,36 @@ impl SnapshotWriter {
   where
     I: IntoIterator<Item = (DocumentOrdinal, Vec<u8>)>,
   {
+    let document_language = language.clone();
+    let documents = documents
+      .into_iter()
+      .map(move |(document, bytes)| (document, document_language.clone(), bytes));
+    self.add_file_documents(ordinal, key, language, content_hash, documents)
+  }
+
+  /// Adds one file with an explicit language for each primary or injected document.
+  ///
+  /// Use this form when injected documents have a language different from the
+  /// file's primary language. The primary `language` remains file metadata;
+  /// projection completeness is derived from document languages.
+  pub fn add_file_documents<I>(
+    &mut self,
+    ordinal: FileOrdinal,
+    key: FileKey,
+    language: LanguageKey,
+    content_hash: ContentHash,
+    documents: I,
+  ) -> Result<(), StorageError>
+  where
+    I: IntoIterator<Item = (DocumentOrdinal, LanguageKey, Vec<u8>)>,
+  {
     if ordinal.get() as usize != self.files.len() {
       return Err(StorageError::InvalidManifest(
         "file ordinals must be dense and ordered",
       ));
     }
     let mut records = Vec::new();
-    for (expected, (document, bytes)) in documents.into_iter().enumerate() {
+    for (expected, (document, document_language, bytes)) in documents.into_iter().enumerate() {
       if document.get() as usize != expected {
         return Err(StorageError::InvalidManifest(
           "document ordinals must be dense and ordered",
@@ -298,6 +337,7 @@ impl SnapshotWriter {
       }
       records.push(DocumentRecord {
         ordinal: document,
+        language: document_language,
         hash,
         byte_len,
         blocks,
@@ -314,6 +354,37 @@ impl SnapshotWriter {
       language,
       content_hash,
       documents: records,
+    });
+    Ok(())
+  }
+
+  /// Adds one independently checksummed, language-bound projection block to the staging pack.
+  ///
+  /// Projection coverage may be partial while staging, but a reader requesting
+  /// it as complete will reject it rather than silently lose candidates.
+  pub fn add_projection(&mut self, projection: &ProjectionIndex) -> Result<(), StorageError> {
+    let binding = projection.binding();
+    binding.validate_complete(
+      self.snapshot,
+      self.generation(),
+      binding.language(),
+      binding.coverage(),
+    )?;
+    if self
+      .projections
+      .iter()
+      .any(|pending| pending.binding.language() == binding.language())
+    {
+      return Err(StorageError::InvalidManifest(
+        "duplicate language projection",
+      ));
+    }
+    let bytes = projection.encode();
+    let hash = checksum::digest(&bytes);
+    let block = self.staging.insert(hash, &bytes)?;
+    self.projections.push(PendingProjection {
+      binding: binding.clone(),
+      block,
     });
     Ok(())
   }
@@ -358,6 +429,17 @@ impl SnapshotWriter {
         }
       })
       .collect();
+    let projections: Vec<_> = self
+      .projections
+      .into_iter()
+      .map(|projection| {
+        referenced_packs.insert(projection.block.pack.clone());
+        ProjectionRecord {
+          binding: projection.binding,
+          block: projection.block,
+        }
+      })
+      .collect();
     if let Some(pack) = new_pack {
       known_packs.insert(pack.name.clone(), pack);
     }
@@ -379,6 +461,7 @@ impl SnapshotWriter {
       generation,
       files,
       packs,
+      projections,
     };
     validate_manifest(&self.store, &manifest)?;
     let actual_generation = self.store.current_generation()?;
@@ -452,6 +535,11 @@ impl SnapshotReader {
     )
   }
 
+  /// Returns the immutable manifest generation pinned by this reader.
+  pub fn generation(&self) -> u64 {
+    self.manifest.generation
+  }
+
   /// Returns the number of immutable pack files referenced by this snapshot.
   pub fn pack_count(&self) -> usize {
     self.manifest.packs.len()
@@ -500,6 +588,89 @@ impl SnapshotReader {
     }
     Ok(bytes)
   }
+
+  /// Reads a complete projection for `language`, or explicitly signals that no block exists.
+  ///
+  /// Missing projections are a conservative fallback signal. Present but
+  /// stale, corrupt, mixed-generation, or partially covering projections are
+  /// rejected and must never be treated as complete.
+  pub fn read_projection(
+    &self,
+    language: &LanguageKey,
+  ) -> Result<ProjectionAvailability, StorageError> {
+    let mut records = self
+      .manifest
+      .projections
+      .iter()
+      .filter(|record| record.binding.language() == language);
+    let Some(record) = records.next() else {
+      return Ok(ProjectionAvailability::Missing);
+    };
+    if records.next().is_some() {
+      return Err(StorageError::InvalidManifest(
+        "duplicate language projection",
+      ));
+    }
+    let bytes = pack::read_block(
+      &self.root.join("packs").join(&record.block.pack),
+      &record.block,
+    )?;
+    let projection = ProjectionIndex::decode(&bytes)?;
+    if projection.binding() != &record.binding {
+      return Err(ProjectionError::InvalidData("manifest and projection bindings differ").into());
+    }
+    let expected_coverage: Vec<_> = self
+      .manifest
+      .files
+      .iter()
+      .filter(|file| {
+        file
+          .documents
+          .iter()
+          .any(|document| &document.language == language)
+      })
+      .map(|file| file.ordinal)
+      .collect();
+    projection.binding().validate_complete(
+      self.manifest.snapshot,
+      self.manifest.generation,
+      language,
+      &expected_coverage,
+    )?;
+    Ok(ProjectionAvailability::Available(Box::new(projection)))
+  }
+
+  /// Reports canonical payload, projection payload, pack overhead, and manifest bytes.
+  pub fn storage_bytes(&self) -> StorageByteAccounting {
+    let mut seen_blocks = HashSet::new();
+    let canonical_payload_bytes = self
+      .manifest
+      .files
+      .iter()
+      .flat_map(|file| &file.documents)
+      .flat_map(|document| &document.blocks)
+      .filter(|block| seen_blocks.insert(block.hash))
+      .map(|block| block.byte_len)
+      .sum();
+    let projection_payload_bytes = self
+      .manifest
+      .projections
+      .iter()
+      .filter(|projection| seen_blocks.insert(projection.block.hash))
+      .map(|projection| projection.block.byte_len)
+      .sum();
+    let pack_bytes: u64 = self.manifest.packs.iter().map(|pack| pack.byte_len).sum();
+    let payload_bytes = canonical_payload_bytes + projection_payload_bytes;
+    let manifest_bytes =
+      serde_json::to_vec(self.manifest.as_ref()).map_or(0, |bytes| bytes.len() as u64);
+    StorageByteAccounting {
+      canonical_payload_bytes,
+      projection_payload_bytes,
+      pack_overhead_bytes: pack_bytes.saturating_sub(payload_bytes),
+      manifest_bytes,
+      total_bytes: pack_bytes.saturating_add(manifest_bytes),
+    }
+  }
 }
 
 #[derive(Debug)]
@@ -509,6 +680,49 @@ struct PendingFile {
   language: LanguageKey,
   content_hash: ContentHash,
   documents: Vec<DocumentRecord>,
+}
+
+#[derive(Debug)]
+struct PendingProjection {
+  binding: crate::ProjectionBinding,
+  block: BlockLocation,
+}
+
+/// Byte accounting for all immutable data referenced by one snapshot manifest.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StorageByteAccounting {
+  canonical_payload_bytes: u64,
+  projection_payload_bytes: u64,
+  pack_overhead_bytes: u64,
+  manifest_bytes: u64,
+  total_bytes: u64,
+}
+
+impl StorageByteAccounting {
+  /// Returns independently addressed canonical document payload bytes.
+  pub const fn canonical_payload_bytes(self) -> u64 {
+    self.canonical_payload_bytes
+  }
+
+  /// Returns independently addressed rebuildable projection payload bytes.
+  pub const fn projection_payload_bytes(self) -> u64 {
+    self.projection_payload_bytes
+  }
+
+  /// Returns pack headers and per-block addressing overhead.
+  pub const fn pack_overhead_bytes(self) -> u64 {
+    self.pack_overhead_bytes
+  }
+
+  /// Returns serialized manifest bytes.
+  pub const fn manifest_bytes(self) -> u64 {
+    self.manifest_bytes
+  }
+
+  /// Returns referenced pack plus manifest bytes.
+  pub const fn total_bytes(self) -> u64 {
+    self.total_bytes
+  }
 }
 
 struct WriterLease {
@@ -605,6 +819,29 @@ fn validate_manifest(store: &SnapshotStore, manifest: &Manifest) -> Result<(), S
           "document blocks do not cover its declared length",
         ));
       }
+    }
+  }
+  let mut projection_languages = HashSet::new();
+  for projection in &manifest.projections {
+    if !projection_languages.insert(projection.binding.language()) {
+      return Err(StorageError::InvalidManifest(
+        "duplicate language projection",
+      ));
+    }
+    let pack = packs
+      .get(projection.block.pack.as_str())
+      .ok_or(StorageError::InvalidManifest(
+        "projection references missing pack",
+      ))?;
+    let end = projection
+      .block
+      .offset
+      .checked_add(projection.block.byte_len)
+      .ok_or(StorageError::InvalidManifest("projection range overflow"))?;
+    if end > pack.byte_len {
+      return Err(StorageError::InvalidManifest(
+        "projection range exceeds pack",
+      ));
     }
   }
   Ok(())

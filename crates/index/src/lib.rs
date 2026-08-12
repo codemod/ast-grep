@@ -11,6 +11,7 @@ mod document;
 mod error;
 mod format;
 mod ids;
+mod index;
 mod query;
 mod request;
 mod result;
@@ -22,6 +23,11 @@ pub use format::DocumentFormatError;
 pub use ids::{
   ContentHash, DocumentId, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, NodeOrdinal,
   RepositoryId, Snapshot, SnapshotId,
+};
+pub use index::{
+  DocumentCoordinate, DocumentPosting, FilePosting, NodeCoordinate, NodePosting,
+  PROJECTION_SCHEMA_VERSION, PostingRepresentation, ProjectionAvailability, ProjectionBinding,
+  ProjectionBuilder, ProjectionError, ProjectionIndex, ProjectionStats, StructuralDistance,
 };
 pub use query::{
   CandidatePlan, CandidatePosition, CandidateRange, DocumentCandidates, FileCandidates, FileScope,
@@ -35,4 +41,6 @@ pub use result::{
   ByteRange, CaptureRecord, CompletionStatus, CompletionSummary, LabelRecord, LimitKind,
   MatchCoordinates, MatchRecord, MetavariableValue, SearchItem, SearchMetrics,
 };
-pub use storage::{SnapshotReader, SnapshotStore, SnapshotWriter, StorageError};
+pub use storage::{
+  SnapshotReader, SnapshotStore, SnapshotWriter, StorageByteAccounting, StorageError,
+};
