@@ -19,7 +19,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     .ok_or("set AST_GREP_INDEX_CORPUS to the pinned VS Code checkout")?;
   verify_revision(&corpus)?;
   let discovered = discover_files(&DiscoveryOptions::new([corpus.clone()])?, |path| {
-    SupportLang::from_path(path) == Some(SupportLang::TypeScript)
+    matches!(
+      SupportLang::from_path(path),
+      Some(SupportLang::TypeScript | SupportLang::Tsx)
+    )
   })?;
   let files: Arc<[CorpusFile]> = discovered
     .files()
@@ -27,6 +30,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     .enumerate()
     .map(|(ordinal, file)| CorpusFile {
       ordinal: ordinal as u32,
+      language: SupportLang::from_path(file.path()).expect("discovery filtered language"),
       source: Arc::from(file.source()),
     })
     .collect::<Vec<_>>()
@@ -46,6 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
   let mut selective_first_times = Vec::new();
   let mut regex_times = Vec::new();
   let mut relation_times = Vec::new();
+  let mut import_usage_matches_per_second = 0.0;
   let mut selective_candidates = 0u64;
   let mut selective_oracle_candidates = 0u64;
   let mut broad_nodes_per_second = 0.0;
@@ -62,7 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let exact = actual.hits == oracle.hits && first_exact;
     parity_passed &= exact;
 
-    if case.class != QueryClass::Broad {
+    if case.class.is_selective() {
       selective_times.push(exhaustive_ms);
       selective_first_times.push(first_ms);
       selective_candidates += actual.candidates_examined;
@@ -71,8 +76,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     if case.class == QueryClass::Regex {
       regex_times.push(exhaustive_ms);
     }
-    if case.class == QueryClass::Relation {
+    if case.class.is_relation() {
       relation_times.push(exhaustive_ms);
+    }
+    if case.class == QueryClass::RelationThroughput {
+      import_usage_matches_per_second = actual.hits.len() as f64 / (exhaustive_ms / 1_000.0);
     }
     if case.class == QueryClass::Broad {
       broad_nodes_per_second = actual.candidates_examined as f64 / (exhaustive_ms / 1_000.0);
@@ -109,6 +117,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     "selective_exhaustive_geomean_ms": geometric_mean(&selective_times),
     "regex_exhaustive_geomean_ms": geometric_mean(&regex_times),
     "relation_exhaustive_geomean_ms": geometric_mean(&relation_times),
+    "import_usage_matches_per_second": import_usage_matches_per_second,
     "candidate_ratio": ratio(selective_candidates, selective_oracle_candidates),
     "broad_query_nodes_per_second": broad_nodes_per_second,
     "queries": query_reports,
@@ -120,6 +129,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[derive(Clone)]
 pub(crate) struct CorpusFile {
   pub(crate) ordinal: u32,
+  pub(crate) language: SupportLang,
   pub(crate) source: Arc<str>,
 }
 
@@ -128,7 +138,7 @@ pub(crate) enum QueryClass {
   Pattern,
   Regex,
   Relation,
-  Composite,
+  RelationThroughput,
   Broad,
 }
 
@@ -138,9 +148,17 @@ impl QueryClass {
       Self::Pattern => "pattern",
       Self::Regex => "regex",
       Self::Relation => "relation",
-      Self::Composite => "composite",
+      Self::RelationThroughput => "relation_throughput",
       Self::Broad => "broad",
     }
+  }
+
+  const fn is_selective(self) -> bool {
+    !matches!(self, Self::RelationThroughput | Self::Broad)
+  }
+
+  const fn is_relation(self) -> bool {
+    matches!(self, Self::Relation | Self::RelationThroughput)
   }
 }
 
@@ -148,7 +166,8 @@ impl QueryClass {
 pub(crate) struct QueryCase {
   pub(crate) name: &'static str,
   pub(crate) class: QueryClass,
-  pub(crate) rule: &'static str,
+  pub(crate) language: SupportLang,
+  pub(crate) yaml: &'static str,
   pub(crate) required_text: Option<&'static str>,
   pub(crate) required_kind: Option<&'static str>,
 }
@@ -158,6 +177,7 @@ pub(crate) struct SearchHit {
   pub(crate) file: u32,
   pub(crate) start: u32,
   pub(crate) end: u32,
+  pub(crate) semantic_digest: u128,
 }
 
 pub(crate) struct SearchOutcome {
@@ -181,42 +201,70 @@ fn query_cases() -> [QueryCase; 6] {
     QueryCase {
       name: "literal_pattern",
       class: QueryClass::Pattern,
-      rule: "rule: { pattern: 'console.log($A)' }",
+      language: SupportLang::TypeScript,
+      yaml: "id: literal-pattern\nlanguage: typescript\nrule: { pattern: 'console.log($A)' }",
       required_text: Some("console.log"),
       required_kind: None,
     },
     QueryCase {
       name: "required_literal_regex",
       class: QueryClass::Regex,
-      rule: "rule: { regex: 'TODO[A-Za-z0-9 _:-]*' }",
+      language: SupportLang::TypeScript,
+      yaml: "id: required-literal-regex\nlanguage: typescript\nrule: { regex: 'TODO[A-Za-z0-9 _:-]*' }",
       required_text: Some("TODO"),
       required_kind: None,
     },
     QueryCase {
       name: "fallback_regex",
       class: QueryClass::Regex,
-      rule: "rule: { regex: 'T.DO|FIX.E' }",
+      language: SupportLang::TypeScript,
+      yaml: "id: fallback-regex\nlanguage: typescript\nrule: { regex: 'T.DO|FIX.E' }",
       required_text: None,
       required_kind: None,
     },
     QueryCase {
-      name: "text_tree_relation",
+      name: "do_what_brooooooklyn_said",
       class: QueryClass::Relation,
-      rule: "rule:\n  pattern: 'console.log($A)'\n  inside:\n    kind: expression_statement\n    stopBy: end",
-      required_text: Some("console.log"),
-      required_kind: None,
+      language: SupportLang::Tsx,
+      yaml: r#"id: do-what-brooooooklyn-said
+language: Tsx
+rule:
+  kind: jsx_expression
+  has:
+    pattern: $A && $B
+  not:
+    inside:
+      kind: jsx_attribute
+fix: "{$A ? $B : null}""#,
+      required_text: Some("&&"),
+      required_kind: Some("jsx_expression"),
     },
     QueryCase {
-      name: "kind_text_composite",
-      class: QueryClass::Composite,
-      rule: "rule:\n  all:\n    - kind: identifier\n    - regex: '^dispose$'",
-      required_text: Some("dispose"),
+      name: "find_import_usage",
+      class: QueryClass::RelationThroughput,
+      language: SupportLang::TypeScript,
+      yaml: r#"id: find-import-usage
+language: typescript
+rule:
+  kind: identifier
+  pattern: $MOD
+  inside:
+    stopBy: end
+    kind: program
+    has:
+      kind: import_statement
+      has:
+        stopBy: end
+        kind: import_specifier
+        pattern: $MOD"#,
+      required_text: Some("import"),
       required_kind: Some("identifier"),
     },
     QueryCase {
       name: "broad_kind_throughput",
       class: QueryClass::Broad,
-      rule: "rule: { kind: identifier }",
+      language: SupportLang::TypeScript,
+      yaml: "id: broad-kind-throughput\nlanguage: typescript\nrule: { kind: identifier }",
       required_text: None,
       required_kind: Some("identifier"),
     },
@@ -246,9 +294,10 @@ fn fingerprint(hits: &[SearchHit]) -> String {
   let mut value = 0x6c62272e07bb014262b821756295c58du128;
   for hit in hits {
     for part in [
-      u64::from(hit.file),
-      u64::from(hit.start),
-      u64::from(hit.end),
+      u128::from(hit.file),
+      u128::from(hit.start),
+      u128::from(hit.end),
+      hit.semantic_digest,
     ] {
       for byte in part.to_le_bytes() {
         value ^= u128::from(byte);
