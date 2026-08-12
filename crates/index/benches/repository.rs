@@ -141,6 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let revision = git_revision(&corpus);
   let report = json!({
     "schema_version": 1,
+    "parity_passed": 1,
+    "bytes_per_source_byte": storage.total_bytes() as f64 / source_bytes.max(1) as f64,
+    "cold_build_ms": build_ms,
+    "warm_first_result_ms": first_result_ms,
+    "indexed_exhaustive_ms": exhaustive_ms,
     "corpus": {"path": corpus, "git_revision": revision},
     "counts": {
       "files": discovered.files().len(),
