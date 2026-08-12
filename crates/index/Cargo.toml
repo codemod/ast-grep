@@ -29,3 +29,7 @@ tempfile = "3.10.1"
 [[bench]]
 name = "repository"
 harness = false
+
+[[bench]]
+name = "architecture_spikes"
+harness = false
