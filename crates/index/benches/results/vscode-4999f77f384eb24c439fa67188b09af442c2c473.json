@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "measured_at": "2026-08-12",
+  "corpus": {
+    "repository": "https://github.com/microsoft/vscode.git",
+    "git_revision": "4999f77f384eb24c439fa67188b09af442c2c473",
+    "supported_files": 15421,
+    "typescript_files": 12189,
+    "source_bytes": 192328622,
+    "documents": 15523,
+    "injections": 102,
+    "all_nodes": 45190607,
+    "typescript_candidate_nodes": 35022235
+  },
+  "canonical_build": {
+    "elapsed_ms": 239902.693,
+    "projections_built": false
+  },
+  "canonical_storage_bytes": {
+    "canonical": 3863058569,
+    "pack_overhead": 1819024,
+    "manifest": 15012328,
+    "total": 3879889921,
+    "bytes_per_source_byte": 20.173232047594038
+  },
+  "initial_projection_build": {
+    "completed": true,
+    "observed_lower_bound_ms": 342000,
+    "peak_rss_bytes_observed": 7996735488,
+    "total_projection_bytes": 1629938242,
+    "typescript_projection_bytes": 1260145143,
+    "total_snapshot_bytes": 5509829006,
+    "bytes_per_source_byte": 28.647992944076726,
+    "usable": false,
+    "reason": "The monolithic TypeScript projection exceeded the codec's 1 GiB safety limit. Exact elapsed time was lost when its first read failed."
+  },
+  "query_mode": "canonical persisted-CST fallback",
+  "query_method": "One warm observation per rule. Discovery is excluded. The baseline reparses in-memory source with current ast-grep; the indexed path reads persisted CSTs. Counts and ordered match-range fingerprints must agree.",
+  "queries": [
+    {
+      "name": "kind_identifier",
+      "complexity": "simple",
+      "rule": "rule: { kind: identifier }",
+      "matches": 3098929,
+      "match_fingerprint": "b96f493a5b2ee94b0afc2252b986d028",
+      "baseline_exhaustive_ms": 9660.016792,
+      "indexed_first_result_ms": 3.787291,
+      "indexed_exhaustive_ms": 60360.932959,
+      "indexed_over_baseline": 6.248532922736559,
+      "candidates_examined": 35022235,
+      "files_examined": 12189,
+      "bytes_touched": 3006421058
+    },
+    {
+      "name": "literal_pattern",
+      "complexity": "simple",
+      "rule": "rule: { pattern: 'console.log($A)' }",
+      "matches": 1141,
+      "match_fingerprint": "210cabf0e6deed448ecff63e15481482",
+      "baseline_exhaustive_ms": 9255.298083,
+      "indexed_first_result_ms": 7.066084,
+      "indexed_exhaustive_ms": 59866.0465,
+      "indexed_over_baseline": 6.468300206339233,
+      "candidates_examined": 35022235,
+      "files_examined": 12189,
+      "bytes_touched": 3006421058
+    },
+    {
+      "name": "broad_regex",
+      "complexity": "simple",
+      "rule": "rule: { regex: 'TODO|FIXME' }",
+      "matches": 9473,
+      "match_fingerprint": "5908b844c1962d9bf0d8c5eda702adc1",
+      "baseline_exhaustive_ms": 10270.343916,
+      "indexed_first_result_ms": 141.839209,
+      "indexed_exhaustive_ms": 60146.119,
+      "indexed_over_baseline": 5.8562906453696595,
+      "candidates_examined": 35022235,
+      "files_examined": 12189,
+      "bytes_touched": 3006421058
+    },
+    {
+      "name": "complex_relation",
+      "complexity": "complex",
+      "rule": "rule:\n  kind: identifier\n  inside:\n    kind: lexical_declaration\n    stopBy: end",
+      "matches": 1001388,
+      "match_fingerprint": "8cf413a8ef3395fcd0e2ac3c709ba27a",
+      "baseline_exhaustive_ms": 12233.017375,
+      "indexed_first_result_ms": 3.486792,
+      "indexed_exhaustive_ms": 61255.311334,
+      "indexed_over_baseline": 5.007375486867565,
+      "candidates_examined": 35022235,
+      "files_examined": 12189,
+      "bytes_touched": 3006421058
+    },
+    {
+      "name": "constrained_pattern",
+      "complexity": "complex",
+      "rule": "rule: { pattern: 'const $A = $B' }\nconstraints:\n  A: { regex: '^[A-Za-z_][A-Za-z0-9_]*$' }",
+      "matches": 248977,
+      "match_fingerprint": "cfc2ca9ea8a1296e62f51c1026eaecd3",
+      "baseline_exhaustive_ms": 9319.516,
+      "indexed_first_result_ms": 3.813458,
+      "indexed_exhaustive_ms": 59470.894375,
+      "indexed_over_baseline": 6.381328641423011,
+      "candidates_examined": 35022235,
+      "files_examined": 12189,
+      "bytes_touched": 3006421058
+    }
+  ]
+}
