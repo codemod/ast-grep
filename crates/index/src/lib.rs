@@ -14,6 +14,7 @@ mod ids;
 mod query;
 mod request;
 mod result;
+mod storage;
 
 pub use document::{DocumentBuilder, IMMUTABLE_EDIT_ERROR, IndexedDoc, IndexedNode, ParseIdentity};
 pub use error::IndexError;
@@ -31,3 +32,4 @@ pub use result::{
   ByteRange, CaptureRecord, CompletionStatus, CompletionSummary, LabelRecord, LimitKind,
   MatchCoordinates, MatchRecord, MetavariableValue, SearchItem, SearchMetrics,
 };
+pub use storage::{SnapshotReader, SnapshotStore, SnapshotWriter, StorageError};

@@ -1,4 +1,4 @@
-mod checksum;
+pub(crate) mod checksum;
 mod header;
 
 use crate::DocumentOrdinal;
@@ -259,6 +259,36 @@ pub(crate) fn decode<L: LanguageExt>(
     expected.clone(),
     DocumentOrdinal::new(header.document_ordinal),
   ))
+}
+
+/// Splits a valid-format document at its exact source section for pack-level deduplication.
+///
+/// The chunks concatenate to the original byte stream. Invalid or foreign
+/// input remains one opaque chunk so storage can still carry caller-owned data.
+pub(crate) fn storage_chunks(bytes: &[u8]) -> Vec<&[u8]> {
+  let Ok(header) = Header::read(bytes) else {
+    return vec![bytes];
+  };
+  let Ok(source_len) = usize::try_from(header.source_len) else {
+    return vec![bytes];
+  };
+  let Some(source_start) = HEADER_LEN.checked_add(header.language_len as usize) else {
+    return vec![bytes];
+  };
+  let Some(source_end) = source_start.checked_add(source_len) else {
+    return vec![bytes];
+  };
+  if source_end > bytes.len() {
+    return vec![bytes];
+  }
+  [
+    &bytes[..source_start],
+    &bytes[source_start..source_end],
+    &bytes[source_end..],
+  ]
+  .into_iter()
+  .filter(|chunk| !chunk.is_empty())
+  .collect()
 }
 
 fn check_identity(header: &Header, expected: &ParseIdentity) -> Result<(), DocumentFormatError> {
