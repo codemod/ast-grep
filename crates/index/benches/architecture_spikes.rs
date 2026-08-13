@@ -357,7 +357,7 @@ fn query_cases() -> [QueryCase; 6] {
       class: QueryClass::Pattern,
       language: SupportLang::TypeScript,
       yaml: "id: literal-pattern\nlanguage: typescript\nrule: { pattern: 'console.log($A)' }",
-      required_text: Some("console.log"),
+      required_text: Some("console"),
       required_kind: None,
     },
     QueryCase {
