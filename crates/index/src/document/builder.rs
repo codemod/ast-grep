@@ -1,7 +1,7 @@
 use super::arena::{Arena, ERROR, EXTRA, FieldEntry, KindEntry, MISSING, NAMED, NONE, PackedNode};
 use super::{IndexedDoc, ParseIdentity};
 use crate::{DocumentFormatError, DocumentOrdinal};
-use ast_grep_core::source::{Doc, SgNode};
+use ast_grep_core::source::Doc;
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -124,44 +124,70 @@ impl BuildState {
 
     let mut previous = None;
     let mut children = Vec::with_capacity(child_count as usize);
-    for child_index in 0..child_count {
-      let child = node
-        .child(child_index)
-        .ok_or(DocumentFormatError::InvalidData(
-          "missing Tree-sitter child",
-        ))?;
-      let child_ordinal =
-        self.push_node(child, Some(ordinal), node.field_name_for_child(child_index))?;
-      if let Some(previous) = previous {
-        self.nodes[previous as usize].next_sibling = child_ordinal;
-        self.nodes[child_ordinal as usize].previous_sibling = previous;
-      } else {
-        self.nodes[ordinal as usize].first_child = child_ordinal;
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+      loop {
+        let child = cursor.node();
+        let child_ordinal = self.push_node(child, Some(ordinal), cursor.field_name())?;
+        if let Some(previous) = previous {
+          self.nodes[previous as usize].next_sibling = child_ordinal;
+          self.nodes[child_ordinal as usize].previous_sibling = previous;
+        } else {
+          self.nodes[ordinal as usize].first_child = child_ordinal;
+        }
+        children.push((child, child_ordinal));
+        previous = Some(child_ordinal);
+        if !cursor.goto_next_sibling() {
+          break;
+        }
       }
-      children.push((child, child_ordinal));
-      previous = Some(child_ordinal);
     }
-    let sibling_ordinals: HashMap<_, _> = children
-      .iter()
-      .map(|(child, ordinal)| (child.id(), *ordinal))
-      .collect();
-    for (child, child_ordinal) in &children {
-      self.nodes[*child_ordinal as usize].next_observable =
-        sibling_ordinal(child.next_sibling(), &sibling_ordinals);
-      self.nodes[*child_ordinal as usize].previous_observable =
-        sibling_ordinal(child.prev_sibling(), &sibling_ordinals);
-      self.nodes[*child_ordinal as usize].next_all_start =
-        sibling_ordinal(SgNode::next_all(child).next(), &sibling_ordinals);
-      self.nodes[*child_ordinal as usize].previous_all_start =
-        sibling_ordinal(SgNode::prev_all(child).next(), &sibling_ordinals);
+    if children.len() != child_count as usize {
+      return Err(DocumentFormatError::InvalidData(
+        "Tree-sitter child count differs from cursor traversal",
+      ));
+    }
+    let mut first_child_ending_after_start = 0;
+    let mut next_observable = 1;
+    for (index, (child, child_ordinal)) in children.iter().enumerate() {
+      let previous = index.checked_sub(1).map_or(NONE, |index| children[index].1);
+      next_observable = next_observable.max(index + 1);
+      while children.get(next_observable).is_some_and(|(candidate, _)| {
+        candidate.end_byte() <= child.end_byte()
+          || (!child.is_missing() && candidate.start_byte() <= child.start_byte())
+      }) {
+        next_observable += 1;
+      }
+      let next = children
+        .get(next_observable)
+        .map_or(NONE, |candidate| candidate.1);
+      self.nodes[*child_ordinal as usize].previous_observable = previous;
+      self.nodes[*child_ordinal as usize].next_observable = next;
+
+      while children
+        .get(first_child_ending_after_start)
+        .is_some_and(|(candidate, _)| candidate.end_byte() <= child.start_byte())
+      {
+        first_child_ending_after_start += 1;
+      }
+      set_all_sibling_starts(
+        &mut self.nodes[*child_ordinal as usize],
+        &children,
+        first_child_ending_after_start,
+      );
     }
     // Tree-sitter defines root `next_all`/`prev_all` through a cursor on the
     // root itself, so it can expose root children despite having no parent.
     if parent.is_none() {
-      self.nodes[ordinal as usize].next_all_start =
-        sibling_ordinal(SgNode::next_all(&node).next(), &sibling_ordinals);
-      self.nodes[ordinal as usize].previous_all_start =
-        sibling_ordinal(SgNode::prev_all(&node).next(), &sibling_ordinals);
+      let first_child_ending_after_start = children
+        .iter()
+        .position(|(child, _)| child.end_byte() > node.start_byte())
+        .unwrap_or(children.len());
+      set_all_sibling_starts(
+        &mut self.nodes[ordinal as usize],
+        &children,
+        first_child_ending_after_start,
+      );
     }
     self.nodes[ordinal as usize].subtree_end = u32::try_from(self.nodes.len())
       .map_err(|_| DocumentFormatError::LimitExceeded("node count"))?;
@@ -227,9 +253,10 @@ fn checked_u32(value: usize, label: &'static str) -> Result<u32, DocumentFormatE
   u32::try_from(value).map_err(|_| DocumentFormatError::LimitExceeded(label))
 }
 
-fn sibling_ordinal(sibling: Option<Node<'_>>, children: &HashMap<usize, u32>) -> u32 {
-  let Some(sibling) = sibling else {
-    return NONE;
+fn set_all_sibling_starts(node: &mut PackedNode, children: &[(Node<'_>, u32)], pivot: usize) {
+  let Some((_, _)) = children.get(pivot) else {
+    return;
   };
-  children.get(&sibling.id()).copied().unwrap_or(NONE)
+  node.next_all_start = children.get(pivot + 1).map_or(NONE, |child| child.1);
+  node.previous_all_start = pivot.checked_sub(1).map_or(NONE, |index| children[index].1);
 }
