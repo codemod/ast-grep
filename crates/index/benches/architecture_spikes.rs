@@ -6,6 +6,7 @@ use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_index::{DiscoveryOptions, discover_files};
 use ast_grep_language::SupportLang;
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -205,31 +206,34 @@ pub(crate) fn oracle_scan(
   case: &QueryCase,
   max_matches: Option<usize>,
 ) -> Result<SearchOutcome, Box<dyn Error>> {
-  let serialized: SerializableRuleConfig<SupportLang> = from_str(case.yaml)?;
-  let matcher = serialized.get_matcher(&GlobalRules::default())?;
-  let fixers = if let Some(fix) = &serialized.fix {
-    let env = matcher.get_env(serialized.language);
-    Fixer::parse(fix, &env, &serialized.core.transform)?
-  } else {
-    Vec::new()
-  };
+  verify_candidates(files, case, None, max_matches)
+}
+
+pub(crate) fn verify_candidates(
+  files: &[CorpusFile],
+  case: &QueryCase,
+  candidates: Option<&BTreeMap<u32, BTreeSet<u32>>>,
+  max_matches: Option<usize>,
+) -> Result<SearchOutcome, Box<dyn Error>> {
+  let compiled = compile_query(case)?;
   let mut hits = Vec::new();
   let mut candidates_examined = 0u64;
   'files: for file in files {
     if file.language != case.language {
       continue;
     }
+    let selected = candidates.and_then(|by_file| by_file.get(&file.ordinal));
+    if candidates.is_some() && selected.is_none() {
+      continue;
+    }
     let ast = case.language.ast_grep(&file.source);
-    for node in ast.root().dfs() {
+    for (ordinal, node) in ast.root().dfs().enumerate() {
+      if selected.is_some_and(|ordinals| !ordinals.contains(&(ordinal as u32))) {
+        continue;
+      }
       candidates_examined += 1;
-      if let Some(matched) = matcher.match_node(node) {
-        let range = matched.range();
-        hits.push(SearchHit {
-          file: file.ordinal,
-          start: range.start as u32,
-          end: range.end as u32,
-          semantic_digest: semantic_digest(&matcher, &fixers, &matched),
-        });
+      if let Some(matched) = compiled.matcher.match_node(node) {
+        hits.push(compiled.hit(file.ordinal, &matched));
         if max_matches.is_some_and(|limit| hits.len() >= limit) {
           break 'files;
         }
@@ -241,6 +245,42 @@ pub(crate) fn oracle_scan(
     hits,
     candidates_examined,
   })
+}
+
+pub(crate) struct CompiledQuery {
+  pub(crate) matcher: RuleCore,
+  fixers: Vec<Fixer>,
+}
+
+pub(crate) fn compile_query(case: &QueryCase) -> Result<CompiledQuery, Box<dyn Error>> {
+  let serialized: SerializableRuleConfig<SupportLang> = from_str(case.yaml)?;
+  let matcher = serialized.get_matcher(&GlobalRules::default())?;
+  let fixers = if let Some(fix) = &serialized.fix {
+    let env = matcher.get_env(serialized.language);
+    Fixer::parse(fix, &env, &serialized.core.transform)?
+  } else {
+    Vec::new()
+  };
+  Ok(CompiledQuery { matcher, fixers })
+}
+
+impl CompiledQuery {
+  pub(crate) fn hit<D: ast_grep_core::Doc>(
+    &self,
+    file: u32,
+    matched: &ast_grep_core::NodeMatch<'_, D>,
+  ) -> SearchHit
+  where
+    D::Source: ast_grep_core::source::Content<Underlying = u8>,
+  {
+    let range = matched.range();
+    SearchHit {
+      file,
+      start: range.start as u32,
+      end: range.end as u32,
+      semantic_digest: semantic_digest(&self.matcher, &self.fixers, matched),
+    }
+  }
 }
 
 fn semantic_digest<D: ast_grep_core::Doc>(
