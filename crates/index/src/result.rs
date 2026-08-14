@@ -330,6 +330,9 @@ pub struct SearchMetrics {
   /// Persisted text projection bytes decoded for candidate lookup.
   #[serde(default)]
   pub projection_text_bytes_touched: u64,
+  /// Projection shards consulted after route-level elimination.
+  #[serde(default)]
+  pub projection_shards_consulted: u64,
   /// Exact matches emitted to the caller.
   pub matches_emitted: u64,
 }

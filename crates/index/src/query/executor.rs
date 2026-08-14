@@ -164,6 +164,8 @@ impl<L: LanguageExt> SearchExecutor<L> {
             break;
           }
         };
+        state.metrics.projection_shards_consulted =
+          state.metrics.projection_shards_consulted.saturating_add(1);
         if projection.binding().parse_identity() != Some(&self.identity) {
           state.fail(
             IndexError::SearchFailure(
