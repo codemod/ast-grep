@@ -153,8 +153,8 @@ no fixed global path.
 
 Examples:
 
-- the public-search benchmark used
-  `/private/tmp/ast-grep-public-corpus/.ast-grep-public-index`;
+- the 2026-08-14 public-search benchmark used
+  `/private/tmp/ast-grep-public-corpus/.ast-grep-public-index-v9-compact`;
 - a local CLI can choose `.ast-grep/index` or a user cache directory;
 - a cloud worker can cache packs on SSD while object storage remains durable.
 

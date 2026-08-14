@@ -1,0 +1,373 @@
+{
+  "build_breakdown_ms": {
+    "parallel_prepare_and_wait": 576.3485650000003,
+    "projection_route_merge": 1865.034553999999,
+    "projection_staging": 2835.110223,
+    "projection_write": 579.0990499999997,
+    "publish": 102.441334,
+    "route_staging": 517.627375,
+    "source_staging": 211.3708370000001
+  },
+  "bytes_per_source_byte": 1.9830414733576212,
+  "cold_build_ms": 4242.898334,
+  "corpus": {
+    "git_revision": "4999f77f384eb24c439fa67188b09af442c2c473",
+    "path": "/private/tmp/ast-grep-vscode"
+  },
+  "counts": {
+    "documents": 15522,
+    "files": 15420,
+    "injections": 102,
+    "nodes": 43763985,
+    "source_bytes": 183939918
+  },
+  "incremental_update": {
+    "canonical_cst_bytes": 0,
+    "file": 10,
+    "matches": 1,
+    "packs": 2,
+    "publish_ms": 1009.2264580000001,
+    "total_persistent_bytes": 399684161
+  },
+  "indexed_exhaustive_ms": 7588.0885,
+  "indexed_exhaustive_p95_ms": 11295.681332999999,
+  "parity_passed": 1,
+  "process_open_first_result_ms": 110.649875,
+  "queries": [
+    {
+      "baseline_exhaustive_ms": 8816.698291,
+      "bytes_touched": 106528640,
+      "candidates_examined": 2859917,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "simple",
+      "files_examined": 11665,
+      "indexed_exhaustive_ms": 2344.6577500000003,
+      "indexed_exhaustive_p95_ms": 2383.079083,
+      "indexed_exhaustive_samples_ms": [
+        2383.079083,
+        2320.189667,
+        2278.294459,
+        2372.555167,
+        2344.6577500000003
+      ],
+      "indexed_first_result_ms": 0.10045899999999999,
+      "indexed_first_result_p95_ms": 0.112417,
+      "indexed_over_baseline": 0.2659337625733892,
+      "indexed_process_open_first_result_ms": 110.649875,
+      "language": "TypeScript",
+      "match_fingerprint": "cf35f5de553614a4dbbc937ee1146fee",
+      "matches": 2859917,
+      "name": "kind_identifier",
+      "plan": [
+        {
+          "estimated_candidates": 2859917,
+          "projection": "Kind"
+        }
+      ],
+      "projection_graph_bytes_touched": 106528640,
+      "projection_text_bytes_touched": 0,
+      "rule": "rule: { kind: identifier }",
+      "source_bytes_touched": 0
+    },
+    {
+      "baseline_exhaustive_ms": 9047.207167,
+      "bytes_touched": 147816338,
+      "candidates_examined": 1252,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "simple",
+      "files_examined": 286,
+      "indexed_exhaustive_ms": 2188.569208,
+      "indexed_exhaustive_p95_ms": 2420.8886669999997,
+      "indexed_exhaustive_samples_ms": [
+        2420.8886669999997,
+        2211.021416,
+        2165.167791,
+        2188.569208,
+        2146.6455
+      ],
+      "indexed_first_result_ms": 0.16875,
+      "indexed_first_result_p95_ms": 0.805292,
+      "indexed_over_baseline": 0.24190550383137918,
+      "indexed_process_open_first_result_ms": 3.126542,
+      "language": "TypeScript",
+      "match_fingerprint": "cb7ebea98054c60fbb037d8b2ada84ea",
+      "matches": 1141,
+      "name": "literal_pattern",
+      "plan": [
+        {
+          "estimated_candidates": 1252,
+          "projection": "CanonicalTraversal"
+        }
+      ],
+      "projection_graph_bytes_touched": 74042515,
+      "projection_text_bytes_touched": 73773823,
+      "rule": "rule: { pattern: 'console.log($A)' }",
+      "source_bytes_touched": 0
+    },
+    {
+      "baseline_exhaustive_ms": 11558.9925,
+      "bytes_touched": 147816338,
+      "candidates_examined": 1252,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "simple",
+      "files_examined": 286,
+      "indexed_exhaustive_ms": 2813.3086660000004,
+      "indexed_exhaustive_p95_ms": 3215.665792,
+      "indexed_exhaustive_samples_ms": [
+        3215.665792,
+        2813.3086660000004,
+        2890.590584,
+        2384.267209,
+        2150.089
+      ],
+      "indexed_first_result_ms": 0.13691699999999998,
+      "indexed_first_result_p95_ms": 0.207125,
+      "indexed_over_baseline": 0.24338701370383278,
+      "indexed_process_open_first_result_ms": 2.662375,
+      "language": "TypeScript",
+      "match_fingerprint": "d79dbaeb811d076ee602d6179c634f77",
+      "matches": 107,
+      "name": "variadic_console_pattern",
+      "plan": [
+        {
+          "estimated_candidates": 1252,
+          "projection": "CanonicalTraversal"
+        }
+      ],
+      "projection_graph_bytes_touched": 74042515,
+      "projection_text_bytes_touched": 73773823,
+      "rule": "rule: { pattern: 'console.log($A, $$$ARGS)' }",
+      "source_bytes_touched": 0
+    },
+    {
+      "baseline_exhaustive_ms": 9636.726834,
+      "bytes_touched": 157820212,
+      "candidates_examined": 8576,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "simple",
+      "files_examined": 763,
+      "indexed_exhaustive_ms": 3585.3096669999995,
+      "indexed_exhaustive_p95_ms": 3874.387,
+      "indexed_exhaustive_samples_ms": [
+        3874.387,
+        3567.962334,
+        3457.9365000000003,
+        3642.057792,
+        3585.3096669999995
+      ],
+      "indexed_first_result_ms": 0.12191700000000001,
+      "indexed_first_result_p95_ms": 0.166458,
+      "indexed_over_baseline": 0.3720464145928078,
+      "indexed_process_open_first_result_ms": 10.933791999999999,
+      "language": "TypeScript",
+      "match_fingerprint": "fab9f55e23461487dd270fd8837c7a2f",
+      "matches": 8576,
+      "name": "broad_regex",
+      "plan": [
+        {
+          "estimated_candidates": 8576,
+          "projection": "CanonicalTraversal"
+        }
+      ],
+      "projection_graph_bytes_touched": 76112772,
+      "projection_text_bytes_touched": 75290248,
+      "rule": "rule: { regex: 'TODO|FIXME' }",
+      "source_bytes_touched": 6417192
+    },
+    {
+      "baseline_exhaustive_ms": 11964.098458,
+      "bytes_touched": 106334446,
+      "candidates_examined": 932441,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "complex",
+      "files_examined": 10009,
+      "indexed_exhaustive_ms": 3634.0587920000003,
+      "indexed_exhaustive_p95_ms": 4151.368917,
+      "indexed_exhaustive_samples_ms": [
+        2888.491625,
+        3339.709541,
+        4151.368917,
+        4077.3877079999997,
+        3634.0587920000003
+      ],
+      "indexed_first_result_ms": 0.226916,
+      "indexed_first_result_p95_ms": 0.241625,
+      "indexed_over_baseline": 0.30374698141756135,
+      "indexed_process_open_first_result_ms": 1.264708,
+      "language": "TypeScript",
+      "match_fingerprint": "780b45c714e3564be6d97ba823e8bc50",
+      "matches": 932441,
+      "name": "complex_relation",
+      "plan": [
+        {
+          "estimated_candidates": 2858927,
+          "projection": "Kind"
+        },
+        {
+          "estimated_candidates": 9017661,
+          "projection": "Structure"
+        }
+      ],
+      "projection_graph_bytes_touched": 106334446,
+      "projection_text_bytes_touched": 0,
+      "rule": "rule:\n  kind: identifier\n  inside:\n    kind: lexical_declaration\n    stopBy: end",
+      "source_bytes_touched": 0
+    },
+    {
+      "baseline_exhaustive_ms": 9205.140833,
+      "bytes_touched": 340593111,
+      "candidates_examined": 265149,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "complex",
+      "files_examined": 9897,
+      "indexed_exhaustive_ms": 6237.223249999999,
+      "indexed_exhaustive_p95_ms": 6315.43175,
+      "indexed_exhaustive_samples_ms": [
+        6315.43175,
+        6110.84575,
+        6237.223249999999,
+        6151.5329169999995,
+        6310.583791
+      ],
+      "indexed_first_result_ms": 0.44783300000000004,
+      "indexed_first_result_p95_ms": 1.342583,
+      "indexed_over_baseline": 0.6775804263243692,
+      "indexed_process_open_first_result_ms": 4.822540999999999,
+      "language": "TypeScript",
+      "match_fingerprint": "572c5c60749509c69fb7a32f3e5c25b5",
+      "matches": 235033,
+      "name": "constrained_pattern",
+      "plan": [
+        {
+          "estimated_candidates": 295456,
+          "projection": "Kind"
+        },
+        {
+          "estimated_candidates": 3019688,
+          "projection": "TextTrigram"
+        }
+      ],
+      "projection_graph_bytes_touched": 106334446,
+      "projection_text_bytes_touched": 105872380,
+      "rule": "rule: { pattern: 'const $A = $B' }\nconstraints:\n  A: { regex: '^[A-Za-z_][A-Za-z0-9_]*$' }",
+      "source_bytes_touched": 128386285
+    },
+    {
+      "baseline_exhaustive_ms": 76058.296708,
+      "bytes_touched": 338105588,
+      "candidates_examined": 581930,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "complex",
+      "files_examined": 10571,
+      "indexed_exhaustive_ms": 7588.0885,
+      "indexed_exhaustive_p95_ms": 11295.681332999999,
+      "indexed_exhaustive_samples_ms": [
+        11295.681332999999,
+        7588.0885,
+        7568.318041,
+        7730.303250000001,
+        7583.762625
+      ],
+      "indexed_first_result_ms": 1.6074590000000002,
+      "indexed_first_result_p95_ms": 1.937292,
+      "indexed_over_baseline": 0.09976674246508424,
+      "indexed_process_open_first_result_ms": 4.651541,
+      "language": "TypeScript",
+      "match_fingerprint": "f62fdb4293ccc31859033bd96274d9d9",
+      "matches": 573811,
+      "name": "find_import_usage",
+      "plan": [
+        {
+          "estimated_candidates": 2858304,
+          "projection": "Kind"
+        },
+        {
+          "estimated_candidates": 32357394,
+          "projection": "Structure"
+        },
+        {
+          "estimated_candidates": 581944,
+          "projection": "TextJoin"
+        }
+      ],
+      "projection_graph_bytes_touched": 106310079,
+      "projection_text_bytes_touched": 105865594,
+      "rule": "rule:\n  kind: identifier\n  pattern: $MOD\n  inside:\n    stopBy: end\n    kind: program\n    has:\n      kind: import_statement\n      has:\n        stopBy: end\n        kind: import_specifier\n        pattern: $MOD",
+      "source_bytes_touched": 125929915
+    },
+    {
+      "baseline_exhaustive_ms": 168.5155,
+      "bytes_touched": 4502056,
+      "candidates_examined": 610,
+      "canonical_cst_bytes_touched": 0,
+      "complexity": "complex",
+      "files_examined": 95,
+      "indexed_exhaustive_ms": 6.506292,
+      "indexed_exhaustive_p95_ms": 80.057,
+      "indexed_exhaustive_samples_ms": [
+        80.057,
+        6.506292,
+        6.275708,
+        6.400958,
+        7.721417000000001
+      ],
+      "indexed_first_result_ms": 0.544834,
+      "indexed_first_result_p95_ms": 0.5812499999999999,
+      "indexed_over_baseline": 0.03860945729027894,
+      "indexed_process_open_first_result_ms": 14.881083,
+      "language": "Tsx",
+      "match_fingerprint": "cfb8503cf7dc801bf573978c8d336d42",
+      "matches": 610,
+      "name": "tsx_boolean_jsx",
+      "plan": [
+        {
+          "estimated_candidates": 557067,
+          "projection": "Structure"
+        },
+        {
+          "estimated_candidates": 5258,
+          "projection": "Kind"
+        }
+      ],
+      "projection_graph_bytes_touched": 1901467,
+      "projection_text_bytes_touched": 2600589,
+      "rule": "rule:\n  kind: jsx_expression\n  has:\n    pattern: $A && $B\n  not:\n    inside:\n      kind: jsx_attribute",
+      "source_bytes_touched": 0
+    }
+  ],
+  "query": {
+    "matches": 4611636,
+    "rule": "suite"
+  },
+  "schema_version": 1,
+  "storage_bytes": {
+    "bytes_per_source_byte": 1.9830414733576212,
+    "canonical_cst": 0,
+    "manifest": 13257904,
+    "pack_overhead": 964064,
+    "projections": 288213426,
+    "source": 62325092,
+    "total": 364760486
+  },
+  "timings_ms": {
+    "baseline_exhaustive": 76058.296708,
+    "cold_build_and_publish": 4242.898334,
+    "discovery": 1761.640334,
+    "indexed_exhaustive": 7588.0885,
+    "indexed_exhaustive_p95": 11295.681332999999,
+    "process_open_first_result": 110.649875,
+    "warm_first_result": 1.6074590000000002,
+    "warm_first_result_p95": 1.937292
+  },
+  "warm_first_result_ms": 1.6074590000000002,
+  "warm_first_result_p95_ms": 1.937292,
+  "measured_at": "2026-08-14",
+  "measured_commit": "d80aa1fe",
+  "projection_schema_version": 9,
+  "machine": {
+    "model": "MacBook Pro Mac16,5",
+    "chip": "Apple M4 Max",
+    "cores": 16,
+    "memory_gib": 128
+  }
+}

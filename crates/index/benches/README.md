@@ -1,4 +1,9 @@
-# Repository benchmark
+# Index benchmarks
+
+The crate maintains four benchmark surfaces. Run them on an otherwise idle
+machine and keep corpus revisions fixed when comparing results.
+
+## VS Code production index
 
 Run the opt-in release harness against a pinned VS Code checkout:
 
@@ -36,6 +41,65 @@ construction separately from projection building.
 The first pinned VS Code observation is checked into
 `results/vscode-4999f77f384eb24c439fa67188b09af442c2c473.json`; it is a
 single-run diagnostic, not a statistically stable performance claim.
+
+The current schema-9 report is
+`results/vscode-4999f77f-schema9-2026-08-14.json`. It uses five query
+repetitions, includes the one-file incremental update probe, and records the
+full storage breakdown.
+
+## Architecture spike
+
+Run the older positional-text/preorder-graph hypothesis harness with:
+
+```sh
+AST_GREP_INDEX_CORPUS=/path/to/vscode \
+  cargo bench -p ast-grep-index --bench architecture_spikes
+```
+
+This harness reparses candidates and runs a Tree-sitter oracle for every rule.
+It is useful for comparing architecture hypotheses. It is not the production
+query path. The current report is
+`results/architecture-spikes-4999f77f-2026-08-14.json`.
+
+## Public corpus
+
+The public-search harness uses the pinned 14-repository manifest in
+`.context/compound-engineering/ce-optimize/public-ast-search-experience/corpus.yaml`:
+
+```sh
+AST_GREP_PUBLIC_CORPUS=/path/to/public-corpus \
+AST_GREP_PUBLIC_INDEX=/path/to/public-index \
+AST_GREP_PUBLIC_PROCESS_OPEN_SAMPLES=3 \
+AST_GREP_PUBLIC_WARM_SAMPLES=5 \
+  cargo run --release -p ast-grep-index --example public_search_spikes
+```
+
+It records 21 first-page queries and seven exhaustive parity queries. Its
+process-open samples include oracle work for those seven rules, so use the warm
+fields for serving latency. The current report is
+`results/public-corpus-schema9-2026-08-14.json`.
+
+## Local catalog
+
+Run all supported rules from the ast-grep catalog over a local source tree:
+
+```sh
+AST_GREP_LOCAL_WARM_SAMPLES=3 \
+  cargo run --release -p ast-grep-index --example local_catalog_search -- \
+  /path/to/source-root /path/to/ast-grep.github.io/website/catalog \
+  /path/to/index /path/to/report.json
+```
+
+The current report indexed `~/dev` recursively with ignore-crate rules and the
+4 MiB file limit. The checked-in report removes absolute personal paths and
+matched-source examples but preserves all aggregate and per-rule metrics:
+`results/local-catalog-schema9-2026-08-14.json`.
+
+## Current measurement environment
+
+The 2026-08-14 reports were produced from commit `d80aa1fe` on a 16-core Apple
+M4 Max MacBook Pro with 128 GiB of memory. Timing remains observational: power,
+thermal state, filesystem cache state, and background load can change it.
 
 Current target envelope for a VS Code-scale repository:
 

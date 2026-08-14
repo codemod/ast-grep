@@ -144,7 +144,8 @@ Before the path join, this exact selective pattern had zero matches in the
 14-repository corpus but still verified 21,742 candidates and read about 242
 MB. With projection schema 9, the same parity-checked query routes to zero
 shards, verifies zero candidates, touches zero projection/CST bytes, and has a
-0.29 ms steady-state warm p50 on the benchmark machine.
+0.32 ms warm p50 in the 2026-08-14 five-sample run. Lazy route loading raised
+that run's warm p95 to 191.46 ms; the exhaustive indexed query took 0.22 ms.
 
 The route Bloom filter is only a conservative shard hint. The local path join
 is the proof that rejects terms found in different subtrees. `RuleCore` remains
