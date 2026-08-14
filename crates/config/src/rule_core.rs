@@ -163,9 +163,15 @@ impl RuleCore {
   /// Metavariable constraints remain attached only to this exact verifier and
   /// are deliberately not exposed as candidate filters.
   pub fn inspect(&self) -> RuleCoreInspection {
+    let mut constraints = self
+      .constraints
+      .iter()
+      .map(|(capture, rule)| (capture.clone(), crate::rule::inspection::inspect_rule(rule)))
+      .collect::<Vec<_>>();
+    constraints.sort_by(|left, right| left.0.cmp(&right.0));
     RuleCoreInspection::new(
       crate::rule::inspection::inspect_rule(&self.rule),
-      !self.constraints.is_empty(),
+      constraints,
     )
   }
 

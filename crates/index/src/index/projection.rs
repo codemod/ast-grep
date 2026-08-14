@@ -24,7 +24,10 @@ const MAX_PROJECTION_BYTES: usize = 1 << 30;
 const TEXT_MAGIC: &[u8; 8] = b"SGCSTTXT";
 const TEXT_CODEC_VERSION: u16 = 1;
 const ROUTE_MAGIC: &[u8; 8] = b"SGCSTRTE";
-const ROUTE_CODEC_VERSION: u16 = 7;
+const ROUTE_CODEC_VERSION: u16 = 8;
+const TOKEN_ROUTE_GRAM_WIDTH: usize = 6;
+const TOKEN_ROUTE_BITS_PER_GRAM: usize = 12;
+const TOKEN_ROUTE_HASHES: u64 = 8;
 const MAX_ROUTE_BYTES: usize = 256 << 20;
 
 /// Current semantic schema of rebuildable projection blocks.
@@ -275,6 +278,7 @@ pub struct ProjectionRouteBuilder {
   bytes: Vec<Vec<u32>>,
   pairs: Vec<Vec<u32>>,
   trigrams: Vec<Vec<u32>>,
+  token_gram_blooms: Vec<TokenGramBloom>,
   shard_hashes: Vec<[u8; 32]>,
   shard_count: u32,
 }
@@ -292,6 +296,7 @@ impl ProjectionRouteBuilder {
       bytes: vec![Vec::new(); 256],
       pairs: vec![Vec::new(); 65_536],
       trigrams: Vec::new(),
+      token_gram_blooms: Vec::new(),
       shard_hashes: Vec::new(),
       shard_count: 0,
     }
@@ -342,6 +347,10 @@ impl ProjectionRouteBuilder {
         .map(|posting| atom_key(&posting.atom))
         .collect(),
     );
+    debug_assert_eq!(self.token_gram_blooms.len(), shard_id as usize);
+    self
+      .token_gram_blooms
+      .push(TokenGramBloom::from_hashes(&shard_token_grams(shard)));
     Ok(())
   }
 
@@ -377,6 +386,9 @@ impl ProjectionRouteBuilder {
       let new_shard = self.shard_count;
       remap[old_index] = Some(new_shard);
       self
+        .token_gram_blooms
+        .push(route.token_gram_blooms[old_index].clone());
+      self
         .document_coverage
         .extend(binding.document_coverage().iter().copied());
       self.coverage.extend(binding.coverage().iter().copied());
@@ -409,7 +421,69 @@ impl ProjectionRouteBuilder {
       bytes: dense_route_map(self.bytes, 1),
       pairs: dense_route_map(self.pairs, 2),
       trigrams: trigram_route_map(self.trigrams),
+      token_gram_blooms: self.token_gram_blooms,
     }
+  }
+}
+
+fn shard_token_grams(shard: &ProjectionIndex) -> Vec<u64> {
+  let mut atoms = shard
+    .payload
+    .tokens
+    .iter()
+    .flat_map(|posting| {
+      posting
+        .token
+        .windows(TOKEN_ROUTE_GRAM_WIDTH)
+        .map(token_gram_hash)
+    })
+    .collect::<Vec<_>>();
+  atoms.sort_unstable();
+  atoms.dedup();
+  atoms
+}
+
+fn token_gram_hash(gram: &[u8]) -> u64 {
+  gram.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+    (hash ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3)
+  })
+}
+
+#[derive(Clone, Debug)]
+struct TokenGramBloom {
+  bits: Vec<u64>,
+}
+
+impl TokenGramBloom {
+  fn from_hashes(hashes: &[u64]) -> Self {
+    let word_count = hashes
+      .len()
+      .saturating_mul(TOKEN_ROUTE_BITS_PER_GRAM)
+      .div_ceil(64)
+      .max(1);
+    let mut bloom = Self {
+      bits: vec![0; word_count],
+    };
+    for &hash in hashes {
+      bloom.insert(hash);
+    }
+    bloom
+  }
+
+  fn insert(&mut self, hash: u64) {
+    let second = hash.rotate_left(31) | 1;
+    for index in 0..TOKEN_ROUTE_HASHES {
+      let bit = hash.wrapping_add(index.wrapping_mul(second)) as usize % (self.bits.len() * 64);
+      self.bits[bit / 64] |= 1 << (bit % 64);
+    }
+  }
+
+  fn contains(&self, hash: u64) -> bool {
+    let second = hash.rotate_left(31) | 1;
+    (0..TOKEN_ROUTE_HASHES).all(|index| {
+      let bit = hash.wrapping_add(index.wrapping_mul(second)) as usize % (self.bits.len() * 64);
+      self.bits[bit / 64] & (1 << (bit % 64)) != 0
+    })
   }
 }
 
@@ -553,6 +627,7 @@ pub struct ProjectionRouteIndex {
   bytes: Vec<(Vec<u8>, Vec<u32>)>,
   pairs: Vec<(Vec<u8>, Vec<u32>)>,
   trigrams: Vec<(Vec<u8>, Vec<u32>)>,
+  token_gram_blooms: Vec<TokenGramBloom>,
 }
 
 impl ProjectionRouteIndex {
@@ -606,6 +681,13 @@ impl ProjectionRouteIndex {
     write_route_section(&mut payload, &self.trigrams, |writer, atom| {
       writer.0.extend_from_slice(atom)
     });
+    payload.len(self.token_gram_blooms.len());
+    for bloom in &self.token_gram_blooms {
+      payload.len(bloom.bits.len());
+      for &word in &bloom.bits {
+        payload.u64(word);
+      }
+    }
     assert!(
       payload.0.len() <= MAX_ROUTE_BYTES,
       "projection route exceeds codec limit"
@@ -657,6 +739,24 @@ impl ProjectionRouteIndex {
     let bytes = read_atom_routes(&mut reader, 1, shard_count)?;
     let pairs = read_atom_routes(&mut reader, 2, shard_count)?;
     let trigrams = read_atom_routes(&mut reader, 3, shard_count)?;
+    let token_bloom_shards = reader.count(shard_count as usize)?;
+    if token_bloom_shards != shard_count as usize {
+      return Err(ProjectionError::InvalidData(
+        "token bloom count does not match shard count",
+      ));
+    }
+    let mut token_gram_blooms = Vec::with_capacity(token_bloom_shards);
+    for _ in 0..token_bloom_shards {
+      let word_count = reader.count(MAX_ROUTE_BYTES / 8)?;
+      if word_count == 0 {
+        return Err(ProjectionError::InvalidData("token bloom is empty"));
+      }
+      let mut bits = Vec::with_capacity(word_count);
+      for _ in 0..word_count {
+        bits.push(reader.u64()?);
+      }
+      token_gram_blooms.push(TokenGramBloom { bits });
+    }
     reader.finish()?;
     Ok(Self {
       snapshot,
@@ -669,6 +769,7 @@ impl ProjectionRouteIndex {
       bytes,
       pairs,
       trigrams,
+      token_gram_blooms,
     })
   }
 
@@ -685,7 +786,7 @@ impl ProjectionRouteIndex {
         .into_iter()
         .collect(),
       NodeCandidates::RequiredText(text) => self.route_text(text),
-      NodeCandidates::RequiredSyntaxText(text) => self.route_text(text),
+      NodeCandidates::RequiredSyntaxText(text) => self.route_syntax_text(text),
       NodeCandidates::FromDocuments(documents) => self.route_documents(documents),
       NodeCandidates::Inside { outer, .. } => self.route_nodes(outer),
       NodeCandidates::Has { inner, .. } => self.route_nodes(inner),
@@ -763,6 +864,26 @@ impl ProjectionRouteIndex {
       self.all_shards(),
       routes.into_iter().map(|route| route.into_iter().collect()),
     )
+  }
+
+  fn route_syntax_text(&self, text: &str) -> BTreeSet<u32> {
+    let Some(token) = required_identifier_token(text) else {
+      return self.route_text(text);
+    };
+    if token.len() < TOKEN_ROUTE_GRAM_WIDTH {
+      return self.route_text(text);
+    }
+    self
+      .token_gram_blooms
+      .iter()
+      .enumerate()
+      .filter_map(|(shard, bloom)| {
+        token
+          .windows(TOKEN_ROUTE_GRAM_WIDTH)
+          .all(|gram| bloom.contains(token_gram_hash(gram)))
+          .then_some(shard as u32)
+      })
+      .collect()
   }
 }
 

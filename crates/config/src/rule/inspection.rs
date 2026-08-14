@@ -17,8 +17,12 @@ pub enum RuleInspection {
     kind_id: Option<u16>,
     /// A literal that every exact match contains, when one is known.
     fixed_string: Option<String>,
+    /// Every non-empty terminal text that an exact match must contain.
+    required_strings: Vec<String>,
     /// A pattern made of one captured metavariable, when applicable.
     capture: Option<String>,
+    /// Required single-node captures bound while this pattern matches.
+    captures: Vec<String>,
   },
   /// An exact tree-sitter kind identifier.
   Kind {
@@ -119,15 +123,12 @@ pub enum StopByInspection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuleCoreInspection {
   rule: RuleInspection,
-  has_constraints: bool,
+  constraints: Vec<(String, RuleInspection)>,
 }
 
 impl RuleCoreInspection {
-  pub(crate) fn new(rule: RuleInspection, has_constraints: bool) -> Self {
-    Self {
-      rule,
-      has_constraints,
-    }
+  pub(crate) fn new(rule: RuleInspection, constraints: Vec<(String, RuleInspection)>) -> Self {
+    Self { rule, constraints }
   }
 
   /// Returns the normalized root rule.
@@ -137,7 +138,12 @@ impl RuleCoreInspection {
 
   /// Returns whether exact metavariable constraints remain verifier-only.
   pub const fn has_constraints(&self) -> bool {
-    self.has_constraints
+    !self.constraints.is_empty()
+  }
+
+  /// Returns normalized exact constraints keyed by captured metavariable.
+  pub fn constraints(&self) -> &[(String, RuleInspection)] {
+    &self.constraints
   }
 }
 
@@ -146,7 +152,9 @@ pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
     Rule::Pattern(pattern) => RuleInspection::Pattern {
       kind_id: one_potential_kind(pattern),
       fixed_string: required_pattern_text(pattern),
+      required_strings: required_pattern_texts(pattern),
       capture: single_capture(pattern),
+      captures: pattern_captures(pattern),
     },
     Rule::Kind(kind) => one_potential_kind(kind)
       .map(|kind_id| RuleInspection::Kind { kind_id })
@@ -165,6 +173,27 @@ pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
     Rule::Not(not) => RuleInspection::Not(Box::new(inspect_rule(not.inner()))),
     Rule::Matches(referent) => referent.inspection(),
   }
+}
+
+fn pattern_captures(pattern: &Pattern) -> Vec<String> {
+  fn collect(node: &PatternNode, captures: &mut Vec<String>) {
+    match node {
+      PatternNode::MetaVar {
+        meta_var: ast_grep_core::meta_var::MetaVariable::Capture(name, _),
+      } => captures.push(name.clone()),
+      PatternNode::Internal { children, .. } => {
+        for child in children {
+          collect(child, captures);
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut captures = Vec::new();
+  collect(&pattern.node, &mut captures);
+  captures.sort();
+  captures.dedup();
+  captures
 }
 
 fn single_capture(pattern: &Pattern) -> Option<String> {
@@ -229,6 +258,34 @@ fn required_pattern_text(pattern: &Pattern) -> Option<String> {
     // so no text atom is proven required. Signature ignores terminal text.
     MatchStrictness::Relaxed | MatchStrictness::Signature => None,
   }
+}
+
+fn required_pattern_texts(pattern: &Pattern) -> Vec<String> {
+  fn collect(node: &PatternNode, named_only: bool, output: &mut Vec<String>) {
+    match node {
+      PatternNode::Terminal { text, is_named, .. }
+        if !text.is_empty() && (!named_only || *is_named) =>
+      {
+        output.push(text.clone())
+      }
+      PatternNode::Internal { children, .. } => {
+        for child in children {
+          collect(child, named_only, output);
+        }
+      }
+      _ => {}
+    }
+  }
+  let named_only = match pattern.strictness {
+    MatchStrictness::Cst | MatchStrictness::Smart | MatchStrictness::Template => false,
+    MatchStrictness::Ast => true,
+    MatchStrictness::Relaxed | MatchStrictness::Signature => return Vec::new(),
+  };
+  let mut required = Vec::new();
+  collect(&pattern.node, named_only, &mut required);
+  required.sort();
+  required.dedup();
+  required
 }
 
 fn named_fixed_string(pattern: &PatternNode) -> Option<&str> {

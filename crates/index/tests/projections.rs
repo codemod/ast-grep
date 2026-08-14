@@ -4,9 +4,9 @@ use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_core::{AstGrep, Doc, Language};
 use ast_grep_index::{
   DocumentCoordinate, DocumentOrdinal, FileKey, FileOrdinal, IndexedDoc, LanguageKey,
-  NodeCoordinate, ParseIdentity, PostingRepresentation, ProjectionAvailability, ProjectionBuilder,
-  ProjectionError, RepositoryId, SnapshotId, SnapshotStore, StorageError, StructuralDistance,
-  compile_rule, content_hash,
+  NodeCandidates, NodeCoordinate, ParseIdentity, PostingRepresentation, ProjectionAvailability,
+  ProjectionBuilder, ProjectionError, ProjectionRouteBuilder, ProjectionRouteIndex, RepositoryId,
+  SnapshotId, SnapshotStore, StorageError, StructuralDistance, compile_rule, content_hash,
 };
 use ast_grep_language::{Json, TypeScript};
 
@@ -281,6 +281,90 @@ fn pattern_syntax_atom_posting_points_to_operator_ancestors() {
     .collect();
 
   assert_eq!(texts, ["a && b"]);
+}
+
+#[test]
+fn token_gram_bloom_rejects_shards_without_the_required_token() {
+  let snapshot = SnapshotId::new(1);
+  let language = LanguageKey::new("typescript");
+  let sources = [
+    "import openai from 'openai';",
+    "import other from 'pkg'; const unrelated = 1;",
+  ];
+  let mut shards = Vec::new();
+  for (file, source) in sources.iter().enumerate() {
+    let document = indexed(source);
+    let mut builder = ProjectionBuilder::new(snapshot, 1, language.clone());
+    let file = FileOrdinal::new(file as u32);
+    builder.add_file_source(file, source);
+    builder.add_document(file, &document).unwrap();
+    shards.push(builder.finish().unwrap());
+  }
+  let mut builder = ProjectionRouteBuilder::new(snapshot, 1, language);
+  for shard in &shards {
+    builder.add_shard(shard).unwrap();
+  }
+  let route = builder.finish();
+  let route = ProjectionRouteIndex::decode(&route.encode()).unwrap();
+  let import_kind = TypeScript
+    .get_ts_language()
+    .id_for_node_kind("import_statement", true);
+  let candidates = NodeCandidates::Intersect(vec![
+    NodeCandidates::Kind(import_kind),
+    NodeCandidates::RequiredSyntaxText("openai".to_owned()),
+  ]);
+
+  assert_eq!(route.candidate_shards(&candidates), [0]);
+}
+
+#[test]
+fn captured_regex_literals_narrow_method_candidates_without_dropping_matches() {
+  let source = "class Hi { ngOnInit() {} ngOnDestroy() {} other() {} }";
+  let document = indexed(source);
+  let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+  builder.add_file_source(FileOrdinal::new(0), source);
+  builder
+    .add_document(FileOrdinal::new(0), &document)
+    .unwrap();
+  let projection = builder.finish().unwrap();
+  let serializable: SerializableRuleCore = from_str(
+    "rule:\n  pattern:\n    context: 'class Hi { $METHOD() { $$$_ } }'\n    selector: method_definition\nconstraints:\n  METHOD:\n    regex: ngOnInit|ngOnDestroy",
+  )
+  .unwrap();
+  let verifier = serializable
+    .get_matcher(DeserializeEnv::new(TypeScript))
+    .unwrap();
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let candidates: std::collections::BTreeSet<_> = projection
+    .candidate_nodes(plan.candidates())
+    .unwrap()
+    .iter()
+    .collect();
+  let indexed_root = document.root_node();
+  let ordinal_by_node_id: std::collections::HashMap<_, _> = indexed_root
+    .dfs()
+    .map(|node| (node.node_id(), node.ordinal()))
+    .collect();
+  let ast = AstGrep::doc(document);
+  let exact = ast
+    .root()
+    .find_all(&verifier)
+    .map(|matched| {
+      NodeCoordinate::new(
+        FileOrdinal::new(0),
+        DocumentOrdinal::new(0),
+        ordinal_by_node_id[&matched.get_node().node_id()],
+      )
+    })
+    .collect::<Vec<_>>();
+
+  assert_eq!(exact.len(), 2);
+  assert_eq!(candidates.len(), 2);
+  assert!(
+    exact
+      .iter()
+      .all(|coordinate| candidates.contains(coordinate))
+  );
 }
 
 #[test]

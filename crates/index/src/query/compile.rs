@@ -8,6 +8,7 @@ use ast_grep_config::{
   PositionInspection, RelationInspection, RuleCore, RuleInspection, StopByInspection,
 };
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// Compiles a rule into a language-bound conservative candidate plan.
 ///
@@ -23,11 +24,63 @@ pub fn compile_rule(language: LanguageKey, verifier: &RuleCore) -> CandidatePlan
     .flatten();
   CandidatePlan {
     language,
-    candidates: compile_inspection(inspection.rule()),
+    candidates: intersect(
+      std::iter::once(compile_inspection(inspection.rule()))
+        .chain(compile_constraint_text(&inspection))
+        .collect(),
+    ),
     verifier,
     verifier_has_constraints: inspection.has_constraints(),
     text_joins: compile_text_joins(inspection.rule()),
     exact_candidates,
+  }
+}
+
+fn compile_constraint_text(
+  inspection: &ast_grep_config::RuleCoreInspection,
+) -> impl Iterator<Item = NodeCandidates> + '_ {
+  let captures = guaranteed_root_captures(inspection.rule());
+  inspection
+    .constraints()
+    .iter()
+    .filter(move |(capture, _)| captures.contains(capture))
+    .filter_map(|(_, constraint)| lift_required_text(compile_inspection(constraint)))
+}
+
+fn guaranteed_root_captures(inspection: &RuleInspection) -> BTreeSet<String> {
+  match inspection {
+    RuleInspection::Pattern { captures, .. } => captures.iter().cloned().collect(),
+    RuleInspection::All(parts) => parts.iter().flat_map(guaranteed_root_captures).collect(),
+    RuleInspection::Any(parts) => {
+      let mut parts = parts.iter().map(guaranteed_root_captures);
+      let Some(mut shared) = parts.next() else {
+        return BTreeSet::new();
+      };
+      for captures in parts {
+        shared.retain(|capture| captures.contains(capture));
+      }
+      shared
+    }
+    RuleInspection::Has(relation) => guaranteed_root_captures(&relation.rule),
+    _ => BTreeSet::new(),
+  }
+}
+
+fn lift_required_text(candidate: NodeCandidates) -> Option<NodeCandidates> {
+  match candidate {
+    NodeCandidates::RequiredText(text) | NodeCandidates::RequiredSyntaxText(text) => {
+      Some(NodeCandidates::RequiredSyntaxText(text))
+    }
+    NodeCandidates::Intersect(parts) => {
+      let required = parts.into_iter().filter_map(lift_required_text).collect();
+      Some(intersect(required)).filter(|candidate| !matches!(candidate, NodeCandidates::All))
+    }
+    NodeCandidates::Union(parts) => parts
+      .into_iter()
+      .map(lift_required_text)
+      .collect::<Option<Vec<_>>>()
+      .map(union),
+    _ => None,
   }
 }
 
@@ -105,8 +158,9 @@ fn compile_inspection(inspection: &RuleInspection) -> NodeCandidates {
     RuleInspection::Pattern {
       kind_id,
       fixed_string,
+      required_strings,
       ..
-    } => compile_pattern(*kind_id, fixed_string.as_deref()),
+    } => compile_pattern(*kind_id, fixed_string.as_deref(), required_strings),
     RuleInspection::Kind { kind_id } => NodeCandidates::Kind(*kind_id),
     RuleInspection::Regex { source } => compile_regex(source),
     RuleInspection::Unknown => NodeCandidates::Unknown,
@@ -215,13 +269,26 @@ fn regex_nodes(hir: &regex_syntax::hir::Hir) -> NodeCandidates {
   }
 }
 
-fn compile_pattern(kind_id: Option<u16>, fixed_string: Option<&str>) -> NodeCandidates {
-  let mut candidates = Vec::with_capacity(2);
+fn compile_pattern(
+  kind_id: Option<u16>,
+  fixed_string: Option<&str>,
+  required_strings: &[String],
+) -> NodeCandidates {
+  let mut candidates = Vec::with_capacity(1 + required_strings.len());
   if let Some(kind_id) = kind_id {
     candidates.push(NodeCandidates::Kind(kind_id));
   }
-  if let Some(fixed_string) = fixed_string {
-    candidates.push(NodeCandidates::RequiredSyntaxText(fixed_string.to_string()));
+  if required_strings.is_empty() {
+    if let Some(fixed_string) = fixed_string {
+      candidates.push(NodeCandidates::RequiredSyntaxText(fixed_string.to_string()));
+    }
+  } else {
+    candidates.extend(
+      required_strings
+        .iter()
+        .cloned()
+        .map(NodeCandidates::RequiredSyntaxText),
+    );
   }
   intersect(candidates)
 }

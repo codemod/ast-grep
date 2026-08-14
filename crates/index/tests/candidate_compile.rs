@@ -6,7 +6,7 @@ use ast_grep_core::Language;
 use ast_grep_index::{
   FileCandidates, LanguageKey, NodeCandidates, RelationTraversal, compile_rule,
 };
-use ast_grep_language::TypeScript;
+use ast_grep_language::{Python, TypeScript};
 
 fn matcher(source: &str) -> ast_grep_config::RuleCore {
   let serializable: SerializableRuleCore = from_str(source).expect("rule core should deserialize");
@@ -61,6 +61,24 @@ fn compiled_plan_is_language_bound_and_keeps_the_exact_verifier() {
 }
 
 #[test]
+fn pattern_compilation_keeps_all_required_terminals() {
+  let serializable: SerializableRuleCore = from_str("rule: { pattern: 'import openai' }").unwrap();
+  let verifier = serializable
+    .get_matcher(DeserializeEnv::new(Python))
+    .unwrap();
+  let plan = compile_rule(LanguageKey::new("python"), &verifier);
+  let NodeCandidates::Intersect(parts) = plan.candidates() else {
+    panic!("import pattern should combine kind and terminal text");
+  };
+
+  assert!(
+    parts
+      .iter()
+      .any(|part| matches!(part, NodeCandidates::RequiredSyntaxText(text) if text == "openai"))
+  );
+}
+
+#[test]
 fn signature_patterns_do_not_claim_ignored_text_as_required() {
   let verifier = matcher(
     "rule:\n  pattern:\n    context: 'let value = 1'\n    selector: lexical_declaration\n    strictness: signature",
@@ -101,6 +119,38 @@ fn regex_alternatives_compile_to_sound_text_unions_and_constraints_stay_exact() 
   let plan = compile_rule(LanguageKey::new("typescript"), &constrained_root);
   assert!(plan.verifier_has_constraints());
   assert!(matches!(plan.candidates(), NodeCandidates::All));
+}
+
+#[test]
+fn regex_constraint_on_guaranteed_capture_narrows_its_root_subtree() {
+  let verifier = matcher(
+    "rule:\n  pattern:\n    context: 'class Hi { $METHOD() { $$$_ } }'\n    selector: method_definition\nconstraints:\n  METHOD:\n    regex: ngOnInit|ngOnDestroy",
+  );
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  assert!(plan.verifier_has_constraints());
+  let NodeCandidates::Intersect(parts) = plan.candidates() else {
+    panic!("root kind and constrained capture text should intersect");
+  };
+  assert!(parts.iter().any(|part| matches!(
+    part,
+    NodeCandidates::Union(alternatives)
+      if alternatives.iter().all(|alternative| matches!(
+        alternative,
+        NodeCandidates::RequiredSyntaxText(text)
+          if text == "ngOnInit" || text == "ngOnDestroy"
+      ))
+  )));
+}
+
+#[test]
+fn constraint_on_capture_missing_from_one_alternative_stays_verifier_only() {
+  let verifier = matcher(
+    "rule:\n  any:\n    - { pattern: '$METHOD' }\n    - { kind: identifier }\nconstraints:\n  METHOD:\n    regex: ngOnInit|ngOnDestroy",
+  );
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  assert!(!contains_required_text(plan.candidates()));
 }
 
 #[test]
