@@ -29,6 +29,7 @@ const SLOW_RULES: [&str; 4] = [
   "no-await-in-promise-all",
   "no-nested-links",
 ];
+const FOCUS_RULES: [&str; 2] = ["import-openai", "missing-component-decorator"];
 
 struct CatalogRule {
   id: String,
@@ -204,6 +205,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .map(report_elapsed)
     .collect::<Vec<_>>();
+  let focus_elapsed = query_reports
+    .iter()
+    .filter(|report| {
+      report["id"]
+        .as_str()
+        .is_some_and(|id| FOCUS_RULES.contains(&id))
+    })
+    .map(report_elapsed)
+    .collect::<Vec<_>>();
   let expected_report = env::var_os("AST_GREP_LOCAL_EXPECTED_REPORT").map(PathBuf::from);
   let match_parity = expected_report
     .as_deref()
@@ -243,6 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     "completed_queries": searched,
     "index_build_seconds": build_ms / 1000.0,
     "slow_query_geomean_ms": geometric_mean(&slow_elapsed),
+    "focus_query_p95_ms": percentile(&focus_elapsed, 0.95),
     "p95_query_ms": percentile(&elapsed, 0.95),
     "max_query_ms": elapsed.iter().copied().fold(0.0, f64::max),
     "candidates_examined": sum_metric(&query_reports, "candidates"),
