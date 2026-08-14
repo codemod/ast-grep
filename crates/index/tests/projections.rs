@@ -284,6 +284,91 @@ fn pattern_syntax_atom_posting_points_to_operator_ancestors() {
 }
 
 #[test]
+fn pattern_structure_rejects_terms_in_the_wrong_subtree_shape() {
+  let source = r#"
+    wrapper(console.log("other"), "[hello]");
+    console.log(other("[hello]"));
+  "#;
+  let document = indexed(source);
+  let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+  builder.add_file_source(FileOrdinal::new(0), source);
+  builder
+    .add_document(FileOrdinal::new(0), &document)
+    .unwrap();
+  let projection = builder.finish().unwrap();
+  let serializable: SerializableRuleCore =
+    from_str("rule: { pattern: 'console.log(\"[hello]\", $$$ARGS)' }").unwrap();
+  let verifier = serializable
+    .get_matcher(DeserializeEnv::new(TypeScript))
+    .unwrap();
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  let candidates = projection.candidate_nodes(plan.candidates()).unwrap();
+  let exact = AstGrep::doc(document).root().find_all(&verifier).count();
+
+  assert_eq!(exact, 0);
+  assert_eq!(candidates.len(), 0);
+}
+
+#[test]
+fn pattern_structure_candidates_cover_supported_strictness_modes() {
+  let cases = [
+    (
+      "rule: { pattern: 'console.log(\"[hello]\", $$$ARGS)' }",
+      r#"console.log("[hello]", value); console.log("other");"#,
+    ),
+    (
+      "rule:\n  pattern:\n    context: 'a + b'\n    selector: binary_expression\n    strictness: cst",
+      "a + b; a - b;",
+    ),
+    (
+      "rule:\n  pattern:\n    context: 'a === b'\n    selector: binary_expression\n    strictness: ast",
+      "a == b; a === b;",
+    ),
+  ];
+
+  for (rule, source) in cases {
+    let document = indexed(source);
+    let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+    builder.add_file_source(FileOrdinal::new(0), source);
+    builder
+      .add_document(FileOrdinal::new(0), &document)
+      .unwrap();
+    let projection = builder.finish().unwrap();
+    let serializable: SerializableRuleCore = from_str(rule).unwrap();
+    let verifier = serializable
+      .get_matcher(DeserializeEnv::new(TypeScript))
+      .unwrap();
+    let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+    let candidate_ranges: std::collections::BTreeSet<_> = projection
+      .candidate_nodes(plan.candidates())
+      .unwrap()
+      .iter()
+      .map(|coordinate| {
+        let range = document.node_by_ordinal(coordinate.node()).unwrap().range();
+        (range.start, range.end)
+      })
+      .collect();
+    let exact_ranges = AstGrep::doc(document)
+      .root()
+      .find_all(&verifier)
+      .map(|matched| {
+        let range = matched.get_node().range();
+        (range.start, range.end)
+      })
+      .collect::<Vec<_>>();
+
+    assert!(!exact_ranges.is_empty(), "case must exercise a real match");
+    assert!(
+      exact_ranges
+        .iter()
+        .all(|range| candidate_ranges.contains(range)),
+      "candidate plan dropped an exact match for {rule}"
+    );
+  }
+}
+
+#[test]
 fn token_gram_bloom_rejects_shards_without_the_required_token() {
   let snapshot = SnapshotId::new(1);
   let language = LanguageKey::new("typescript");
@@ -315,6 +400,45 @@ fn token_gram_bloom_rejects_shards_without_the_required_token() {
   ]);
 
   assert_eq!(route.candidate_shards(&candidates), [0]);
+}
+
+#[test]
+fn pattern_path_bloom_rejects_shards_with_terms_in_the_wrong_structure() {
+  let snapshot = SnapshotId::new(1);
+  let language = LanguageKey::new("typescript");
+  let sources = [
+    r#"console.log("other"); const message = "[hello]";"#,
+    r#"console.log("[hello]", value);"#,
+  ];
+  let mut shards = Vec::new();
+  for (file, source) in sources.iter().enumerate() {
+    let document = indexed(source);
+    let mut builder = ProjectionBuilder::new(snapshot, 1, language.clone());
+    let file = FileOrdinal::new(file as u32);
+    builder.add_file_source(file, source);
+    builder.add_document(file, &document).unwrap();
+    shards.push(builder.finish().unwrap());
+  }
+  let mut route_builder = ProjectionRouteBuilder::new(snapshot, 1, language.clone());
+  for shard in &shards {
+    route_builder.add_shard(shard).unwrap();
+  }
+  let route = ProjectionRouteIndex::decode(&route_builder.finish().encode()).unwrap();
+  let serializable: SerializableRuleCore =
+    from_str("rule: { pattern: 'console.log(\"[hello]\", $$$ARGS)' }").unwrap();
+  let verifier = serializable
+    .get_matcher(DeserializeEnv::new(TypeScript))
+    .unwrap();
+  let plan = compile_rule(language, &verifier);
+
+  assert_eq!(
+    AstGrep::doc(indexed(sources[1]))
+      .root()
+      .find_all(&verifier)
+      .count(),
+    1
+  );
+  assert_eq!(route.candidate_shards(plan.candidates()), [1]);
 }
 
 #[test]

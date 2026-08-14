@@ -21,9 +21,10 @@ pub use label::{Label, LabelStyle};
 pub use rule::DeserializeEnv;
 pub use rule::referent_rule::GlobalRules;
 pub use rule::{
-  NthChildInspection, ParameterizedUtilError, PositionInspection, RangeInspection,
-  RelationInspection, Rule, RuleCoreInspection, RuleInspection, RuleSerializeError, SelectorError,
-  SerializableGlobalRule, SerializableRule, StopByInspection, parse_selector,
+  NthChildInspection, ParameterizedUtilError, PatternStructureInspection,
+  PatternTerminalInspection, PositionInspection, RangeInspection, RelationInspection, Rule,
+  RuleCoreInspection, RuleInspection, RuleSerializeError, SelectorError, SerializableGlobalRule,
+  SerializableRule, StopByInspection, parse_selector,
 };
 pub use rule_collection::RuleCollection;
 pub use rule_config::{

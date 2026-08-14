@@ -53,6 +53,9 @@ positives more expensive.
 - one byte;
 - a two-byte pair;
 - a three-byte trigram.
+- six-byte token grams in a per-shard Bloom filter;
+- selective exact-terminal plus root-to-leaf kind paths in a per-shard Bloom
+  filter.
 
 Text lookup uses:
 
@@ -66,6 +69,13 @@ repository token vocabulary.
 Structural candidates currently route by a safe inner or outer feature. For
 example, `has(kind: call_expression)` routes to shards that contain that inner
 kind. The shard-local graph then checks the relation.
+
+Pattern routes intersect every required named terminal with the root kind.
+For exact named terminals of at least six bytes that contain punctuation, the
+route also checks a root-to-leaf kind-path fingerprint. This deliberately
+targets selective literals such as `[hello]`; indexing every identifier path
+made route catalogs too large. The shard-local projection performs the full
+terminal-path join for every supported pattern before exact verification.
 
 ## 5. Missing global route
 

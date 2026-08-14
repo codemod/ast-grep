@@ -159,8 +159,14 @@ fn compile_inspection(inspection: &RuleInspection) -> NodeCandidates {
       kind_id,
       fixed_string,
       required_strings,
+      structure,
       ..
-    } => compile_pattern(*kind_id, fixed_string.as_deref(), required_strings),
+    } => compile_pattern(
+      *kind_id,
+      fixed_string.as_deref(),
+      required_strings,
+      structure.as_ref(),
+    ),
     RuleInspection::Kind { kind_id } => NodeCandidates::Kind(*kind_id),
     RuleInspection::Regex { source } => compile_regex(source),
     RuleInspection::Unknown => NodeCandidates::Unknown,
@@ -298,7 +304,25 @@ fn compile_pattern(
   kind_id: Option<u16>,
   fixed_string: Option<&str>,
   required_strings: &[String],
+  structure: Option<&ast_grep_config::PatternStructureInspection>,
 ) -> NodeCandidates {
+  if let Some((root_kind, structure)) = kind_id.zip(structure).filter(|(_, structure)| {
+    structure.terminals.iter().all(|terminal| {
+      !terminal.text.is_empty() && terminal.text.len() <= 128 && !terminal.kind_path.is_empty()
+    })
+  }) {
+    return NodeCandidates::PatternStructure {
+      root_kind,
+      terminals: structure
+        .terminals
+        .iter()
+        .map(|terminal| crate::query::PatternTerminalPath {
+          text: terminal.text.clone(),
+          kind_path: terminal.kind_path.clone(),
+        })
+        .collect(),
+    };
+  }
   let mut candidates = Vec::with_capacity(1 + required_strings.len());
   if let Some(kind_id) = kind_id {
     candidates.push(NodeCandidates::Kind(kind_id));

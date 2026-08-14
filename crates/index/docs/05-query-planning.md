@@ -110,18 +110,19 @@ rule:
 The planner can derive:
 
 - a root syntax kind such as a call expression;
-- exact syntax terminals such as `console`, `.`, `log`, `(`, `)`, and the
-  string literal;
+- exact named terminals such as `console`, `log`, and `[hello]`;
 - the rare required text `[hello]`;
-- a structural shape for the call and its arguments.
+- a root-to-leaf kind path for each named terminal.
 
 A useful candidate path is:
 
 ```text
 shards with "[hello]"
   intersect shards with the root kind
-  -> token nodes containing "[hello]"
-  -> their ancestors of the required root kind
+  intersect an optional terminal-path Bloom filter
+  -> exact leaf nodes for every named terminal
+  -> walk each required kind path to the same root candidate
+  -> intersect the root candidates for all terminals
   -> exact pattern verification
 ```
 
@@ -139,10 +140,15 @@ proof for all of those semantics. The current engine has exact projection
 proofs for some shapes and falls back to `RuleCore` for the rest. Preserving
 parity is more important than removing every verifier call.
 
-**Measured warning:** this exact selective pattern had zero matches in the
-14-repository corpus, but it still verified 21,742 candidates and read about
-242 MB before it proved that result. This is the main example of why token
-co-location and structural proof must improve.
+Before the path join, this exact selective pattern had zero matches in the
+14-repository corpus but still verified 21,742 candidates and read about 242
+MB. With projection schema 9, the same parity-checked query routes to zero
+shards, verifies zero candidates, touches zero projection/CST bytes, and has a
+0.29 ms steady-state warm p50 on the benchmark machine.
+
+The route Bloom filter is only a conservative shard hint. The local path join
+is the proof that rejects terms found in different subtrees. `RuleCore` remains
+the final verifier for candidates that survive.
 
 ## 6. Text joins for metavariables
 

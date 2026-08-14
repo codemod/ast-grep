@@ -10,8 +10,8 @@ mod stop_by;
 
 pub use deserialize_env::{DeserializeEnv, SerializableGlobalRule};
 pub use inspection::{
-  NthChildInspection, PositionInspection, RangeInspection, RelationInspection, RuleCoreInspection,
-  RuleInspection, StopByInspection,
+  NthChildInspection, PatternStructureInspection, PatternTerminalInspection, PositionInspection,
+  RangeInspection, RelationInspection, RuleCoreInspection, RuleInspection, StopByInspection,
 };
 pub use parameterized_util::ParameterizedUtilError;
 use parameterized_util::{SerializableUtilityCall, deserialize_utility_call_matches};

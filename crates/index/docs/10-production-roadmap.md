@@ -86,7 +86,7 @@ rule:
   pattern: 'console.log("[hello]", $$$ARGS)'
 ```
 
-Add proof in steps:
+Projection schema 9 now implements these proof steps:
 
 1. rare text maps to token ranks;
 2. token ranks map to enclosing expression ranks;
@@ -94,7 +94,10 @@ Add proof in steps:
 4. argument position narrows the string location;
 5. only remaining candidates reach `RuleCore`.
 
-Track `21,742 -> C` and `242 MB -> bytes read`. Keep every parity test green.
+The pinned-corpus result is `21,742 -> 0` verified candidates and about
+`242 MB -> 0` query bytes, with exhaustive parity green. The next work in this phase is
+to generalize compact path summaries beyond selective punctuated literals
+without recreating the rejected 1.9529-times storage design.
 
 ## 6. Phase C: relation joins
 

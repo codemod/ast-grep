@@ -39,6 +39,9 @@ fn contains_required_text(candidates: &NodeCandidates) -> bool {
     NodeCandidates::RequiredText(text) | NodeCandidates::RequiredSyntaxText(text) => {
       !text.is_empty()
     }
+    NodeCandidates::PatternStructure { terminals, .. } => {
+      terminals.iter().any(|terminal| !terminal.text.is_empty())
+    }
     NodeCandidates::FromDocuments(documents) => match documents.as_ref() {
       ast_grep_index::DocumentCandidates::FromFiles(files) => files_contain_required_text(files),
       _ => false,
@@ -67,14 +70,27 @@ fn pattern_compilation_keeps_all_required_terminals() {
     .get_matcher(DeserializeEnv::new(Python))
     .unwrap();
   let plan = compile_rule(LanguageKey::new("python"), &verifier);
-  let NodeCandidates::Intersect(parts) = plan.candidates() else {
-    panic!("import pattern should combine kind and terminal text");
+  assert!(matches!(
+    plan.candidates(),
+    NodeCandidates::PatternStructure { terminals, .. }
+      if terminals.iter().any(|terminal| terminal.text == "openai")
+  ));
+}
+
+#[test]
+fn pattern_structure_uses_named_terminals_and_omits_punctuation() {
+  let verifier = matcher("rule: { pattern: 'console.log(\"[hello]\", $$$ARGS)' }");
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let NodeCandidates::PatternStructure { terminals, .. } = plan.candidates() else {
+    panic!("selective pattern should compile to a structural candidate");
   };
 
+  assert!(terminals.iter().any(|terminal| terminal.text == "console"));
+  assert!(terminals.iter().any(|terminal| terminal.text == "[hello]"));
   assert!(
-    parts
+    terminals
       .iter()
-      .any(|part| matches!(part, NodeCandidates::RequiredSyntaxText(text) if text == "openai"))
+      .all(|terminal| ![".", "(", ")", ",", "\""].contains(&terminal.text.as_str()))
   );
 }
 

@@ -39,7 +39,8 @@ pub use index::{
 };
 pub use query::{
   CandidatePlan, CandidatePosition, CandidateRange, DocumentCandidates, FileCandidates, FileScope,
-  FileSet, NodeCandidates, RelationTraversal, SearchExecutor, SearchReport, TextJoin, compile_rule,
+  FileSet, NodeCandidates, PatternTerminalPath, RelationTraversal, SearchExecutor, SearchReport,
+  TextJoin, compile_rule,
 };
 pub use request::{
   CancellationToken, CandidateDomain, PlanStep, ProjectionKind, SearchLimits, SearchPlan,

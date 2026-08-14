@@ -57,6 +57,13 @@ pub enum NodeCandidates {
   RequiredText(String),
   /// Nodes containing one exact syntax terminal required by a pattern.
   RequiredSyntaxText(String),
+  /// Root nodes containing exact terminals at their required grammar paths.
+  PatternStructure {
+    /// Exact kind of the pattern root.
+    root_kind: u16,
+    /// Required root-to-terminal paths.
+    terminals: Vec<PatternTerminalPath>,
+  },
   /// Nodes whose source may start with an indexed identifier prefix.
   RequiredPrefix(String),
   /// Nodes having an exact source range.
@@ -120,6 +127,15 @@ pub enum NodeCandidates {
   /// conservative expression makes the lost pruning opportunity observable
   /// without risking false negatives.
   ExcludeUnknown(Box<NodeCandidates>),
+}
+
+/// One exact pattern terminal anchored by its root-to-leaf grammar path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatternTerminalPath {
+  /// Exact terminal source text.
+  pub text: String,
+  /// Root-to-leaf language-local kind path, including both endpoints.
+  pub kind_path: Vec<u16>,
 }
 
 /// Safe relation traversal used during candidate expansion.
@@ -238,7 +254,10 @@ impl DocumentCandidates {
 impl NodeCandidates {
   fn requires_text_projection(&self) -> bool {
     match self {
-      Self::RequiredText(_) | Self::RequiredSyntaxText(_) | Self::RequiredPrefix(_) => true,
+      Self::RequiredText(_)
+      | Self::RequiredSyntaxText(_)
+      | Self::RequiredPrefix(_)
+      | Self::PatternStructure { .. } => true,
       Self::FromDocuments(documents) => documents.requires_text_projection(),
       Self::NthChild { of_rule, .. } => of_rule
         .as_deref()
@@ -272,6 +291,7 @@ impl NodeCandidates {
       | Self::RequiredText(_)
       | Self::RequiredSyntaxText(_)
       | Self::RequiredPrefix(_)
+      | Self::PatternStructure { .. }
       | Self::Range(_) => false,
     }
   }
@@ -298,6 +318,7 @@ impl NodeCandidates {
       | Self::RequiredText(_)
       | Self::RequiredSyntaxText(_)
       | Self::RequiredPrefix(_)
+      | Self::PatternStructure { .. }
       | Self::Range(_) => false,
     }
   }

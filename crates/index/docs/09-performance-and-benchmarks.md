@@ -115,6 +115,12 @@ service should use long-lived workers and keep route catalogs warm.
 
 Page size was 20.
 
+The table below is the historical projection-schema-8 baseline. Its
+`Shards opened` column was produced by a telemetry bug that counted query-plan
+steps. Candidate, byte, match, and timing values remain useful; shard counts do
+not. Schema 9 reports `routed`, `consulted`, and `with candidates` separately
+from executor metrics.
+
 | Query | Warm p50 | Warm p95 | Matches | Candidates | Shards opened |
 |---|---:|---:|---:|---:|---:|
 | JavaScript `kind: identifier` | 0.10 ms | 8.44 ms | 20 | 20 | 1 |
@@ -139,9 +145,39 @@ Page size was 20.
 | Go struct type relation | 2.93 ms | 48.06 ms | 20 | 20 | 14 |
 | Java public method relation | 3.75 ms | 20.74 ms | 20 | 20 | 15 |
 
-The TypeScript selective-console negative query read 241,774,975 bytes, opened
-14 repositories and 21 shards, and verified 21,742 candidates. It is the main
-false-positive failure.
+The TypeScript selective-console negative query read 241,774,975 bytes, visited
+all 14 repository readers, and verified 21,742 candidates. The old report's
+claim that it opened 21 shards was incorrect.
+
+### Structural-path redesign result
+
+Projection schema 9 was rebuilt over the same pinned 14 repositories and the
+selective-console query was rerun with exhaustive Tree-sitter parity enabled.
+
+| Metric | Schema 8 | Schema 9 |
+|---|---:|---:|
+| Exact matches | 0 | 0 |
+| Candidates verified | 21,742 | 0 |
+| Bytes touched | 241,774,975 | 0 |
+| Repositories with query work | 14 | 0 |
+| Routed shards | not measured correctly | 0 |
+| Consulted shards | not measured correctly | 0 |
+| Warm p50 | 5,767.62 ms | 0.29 ms |
+| Exhaustive indexed query | 5.94 s | 0.22 ms |
+| Index/source ratio | 1.5657 | 1.7411 |
+
+The schema 9 measurement used five warm samples. Its warm p95 was 177.83 ms
+because the first in-process query lazily loaded route data; subsequent samples
+were sub-millisecond. One process-open sample was 21.83 seconds because the
+harness opens 14 independent JSON repository catalogs. That is startup/catalog
+work, not shard search work, and remains a production blocker for a global
+service. A compact global catalog and long-lived workers are still required.
+
+The storage increase is the price of exact named-leaf token postings and
+selective structural route summaries. An unrestricted path Bloom experiment
+reached a 1.9529 ratio and was rejected; schema 9 only places exact named,
+punctuated terminals of at least six bytes in the repository-local path
+summary.
 
 ### Exhaustive details
 

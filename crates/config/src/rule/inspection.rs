@@ -1,7 +1,7 @@
 //! Read-only, owned rule shapes for conservative query planning.
 
 use super::Rule;
-use ast_grep_core::matcher::PatternNode;
+use ast_grep_core::matcher::{PatternNode, kind_utils};
 use ast_grep_core::{MatchStrictness, Matcher, Pattern};
 
 /// A normalized rule shape that exposes only immutable planning information.
@@ -19,6 +19,8 @@ pub enum RuleInspection {
     fixed_string: Option<String>,
     /// Every non-empty terminal text that an exact match must contain.
     required_strings: Vec<String>,
+    /// Conservative root-to-terminal paths that every exact match must contain.
+    structure: Option<PatternStructureInspection>,
     /// A pattern made of one captured metavariable, when applicable.
     capture: Option<String>,
     /// Required single-node captures bound while this pattern matches.
@@ -60,6 +62,22 @@ pub enum RuleInspection {
   GlobalUtility(Box<RuleInspection>),
   /// An opaque or programmatic matcher that must widen to the universe.
   Unknown,
+}
+
+/// A conservative structural view of one parsed pattern.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatternStructureInspection {
+  /// Required terminal paths anchored at that root.
+  pub terminals: Vec<PatternTerminalInspection>,
+}
+
+/// One exact terminal and its language-local kind path from the pattern root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatternTerminalInspection {
+  /// Exact terminal source text.
+  pub text: String,
+  /// Root-to-leaf kind path, including both endpoints.
+  pub kind_path: Vec<u16>,
 }
 
 /// Read-only normalized shape of an `nthChild` predicate.
@@ -153,6 +171,7 @@ pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
       kind_id: one_potential_kind(pattern),
       fixed_string: required_pattern_text(pattern),
       required_strings: required_pattern_texts(pattern),
+      structure: inspect_pattern_structure(pattern),
       capture: single_capture(pattern),
       captures: pattern_captures(pattern),
     },
@@ -173,6 +192,65 @@ pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
     Rule::Not(not) => RuleInspection::Not(Box::new(inspect_rule(not.inner()))),
     Rule::Matches(referent) => referent.inspection(),
   }
+}
+
+fn inspect_pattern_structure(pattern: &Pattern) -> Option<PatternStructureInspection> {
+  one_potential_kind(pattern)?;
+  match pattern.strictness {
+    MatchStrictness::Cst | MatchStrictness::Smart | MatchStrictness::Ast => {}
+    MatchStrictness::Relaxed | MatchStrictness::Signature | MatchStrictness::Template => {
+      return None;
+    }
+  }
+
+  fn contains_error_kind(node: &PatternNode) -> bool {
+    match node {
+      PatternNode::MetaVar { .. } => false,
+      PatternNode::Terminal { kind_id, .. } => kind_utils::is_error_kind(*kind_id),
+      PatternNode::Internal { kind_id, children } => {
+        kind_utils::is_error_kind(*kind_id) || children.iter().any(contains_error_kind)
+      }
+    }
+  }
+  if contains_error_kind(&pattern.node) {
+    return None;
+  }
+
+  fn collect(
+    node: &PatternNode,
+    path: &mut Vec<u16>,
+    terminals: &mut Vec<PatternTerminalInspection>,
+  ) {
+    match node {
+      PatternNode::MetaVar { .. } => {}
+      PatternNode::Terminal {
+        text,
+        is_named,
+        kind_id,
+      } => {
+        if text.is_empty() || !*is_named {
+          return;
+        }
+        path.push(*kind_id);
+        terminals.push(PatternTerminalInspection {
+          text: text.clone(),
+          kind_path: path.clone(),
+        });
+        path.pop();
+      }
+      PatternNode::Internal { kind_id, children } => {
+        path.push(*kind_id);
+        for child in children {
+          collect(child, path, terminals);
+        }
+        path.pop();
+      }
+    }
+  }
+
+  let mut terminals = Vec::new();
+  collect(&pattern.node, &mut Vec::new(), &mut terminals);
+  (!terminals.is_empty()).then_some(PatternStructureInspection { terminals })
 }
 
 fn pattern_captures(pattern: &Pattern) -> Vec<String> {

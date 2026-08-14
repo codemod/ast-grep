@@ -24,14 +24,15 @@ const MAX_PROJECTION_BYTES: usize = 1 << 30;
 const TEXT_MAGIC: &[u8; 8] = b"SGCSTTXT";
 const TEXT_CODEC_VERSION: u16 = 1;
 const ROUTE_MAGIC: &[u8; 8] = b"SGCSTRTE";
-const ROUTE_CODEC_VERSION: u16 = 8;
+const ROUTE_CODEC_VERSION: u16 = 9;
 const TOKEN_ROUTE_GRAM_WIDTH: usize = 6;
 const TOKEN_ROUTE_BITS_PER_GRAM: usize = 12;
 const TOKEN_ROUTE_HASHES: u64 = 8;
+const PATTERN_ROUTE_MAX_DEPTH: usize = 8;
 const MAX_ROUTE_BYTES: usize = 256 << 20;
 
 /// Current semantic schema of rebuildable projection blocks.
-pub const PROJECTION_SCHEMA_VERSION: u16 = 8;
+pub const PROJECTION_SCHEMA_VERSION: u16 = 9;
 
 /// Snapshot and coverage identity embedded in every persisted projection.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -279,6 +280,7 @@ pub struct ProjectionRouteBuilder {
   pairs: Vec<Vec<u32>>,
   trigrams: Vec<Vec<u32>>,
   token_gram_blooms: Vec<TokenGramBloom>,
+  pattern_path_blooms: Vec<TokenGramBloom>,
   shard_hashes: Vec<[u8; 32]>,
   shard_count: u32,
 }
@@ -297,6 +299,7 @@ impl ProjectionRouteBuilder {
       pairs: vec![Vec::new(); 65_536],
       trigrams: Vec::new(),
       token_gram_blooms: Vec::new(),
+      pattern_path_blooms: Vec::new(),
       shard_hashes: Vec::new(),
       shard_count: 0,
     }
@@ -351,6 +354,9 @@ impl ProjectionRouteBuilder {
     self
       .token_gram_blooms
       .push(TokenGramBloom::from_hashes(&shard_token_grams(shard)));
+    self
+      .pattern_path_blooms
+      .push(TokenGramBloom::from_hashes(&shard_pattern_paths(shard)));
     Ok(())
   }
 
@@ -389,6 +395,9 @@ impl ProjectionRouteBuilder {
         .token_gram_blooms
         .push(route.token_gram_blooms[old_index].clone());
       self
+        .pattern_path_blooms
+        .push(route.pattern_path_blooms[old_index].clone());
+      self
         .document_coverage
         .extend(binding.document_coverage().iter().copied());
       self.coverage.extend(binding.coverage().iter().copied());
@@ -422,6 +431,7 @@ impl ProjectionRouteBuilder {
       pairs: dense_route_map(self.pairs, 2),
       trigrams: trigram_route_map(self.trigrams),
       token_gram_blooms: self.token_gram_blooms,
+      pattern_path_blooms: self.pattern_path_blooms,
     }
   }
 }
@@ -444,9 +454,60 @@ fn shard_token_grams(shard: &ProjectionIndex) -> Vec<u64> {
 }
 
 fn token_gram_hash(gram: &[u8]) -> u64 {
-  gram.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-    (hash ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3)
-  })
+  fnv1a(0xcbf2_9ce4_8422_2325, gram)
+}
+
+fn shard_pattern_paths(shard: &ProjectionIndex) -> Vec<u64> {
+  let mut hashes = Vec::new();
+  for posting in &shard.payload.tokens {
+    for &leaf in &posting.nodes {
+      let leaf_node = &shard.payload.nodes[leaf as usize];
+      let leaf_len = leaf_node.end_byte.saturating_sub(leaf_node.start_byte) as usize;
+      if leaf_node.flags & NAMED == 0
+        || posting.token.len() != leaf_len
+        || !is_structural_route_token(&posting.token)
+      {
+        continue;
+      }
+      let mut reversed_path = Vec::with_capacity(PATTERN_ROUTE_MAX_DEPTH);
+      let mut current = Some(leaf);
+      while let Some(rank) = current.filter(|_| reversed_path.len() < PATTERN_ROUTE_MAX_DEPTH) {
+        let node = &shard.payload.nodes[rank as usize];
+        reversed_path.push(node.runtime_kind);
+        hashes.push(pattern_path_hash(
+          &posting.token,
+          reversed_path.iter().rev().copied(),
+        ));
+        current = node.parent;
+      }
+    }
+  }
+  hashes.sort_unstable();
+  hashes.dedup();
+  hashes
+}
+
+fn is_structural_route_token(text: &[u8]) -> bool {
+  text.len() >= TOKEN_ROUTE_GRAM_WIDTH
+    && text
+      .iter()
+      .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'$'))
+}
+
+fn pattern_path_hash(text: &[u8], kind_path: impl IntoIterator<Item = u16>) -> u64 {
+  let mut hash = fnv1a(0xcbf2_9ce4_8422_2325, text);
+  hash = fnv1a(hash, &[0xff]);
+  for kind in kind_path {
+    hash = fnv1a(hash, &kind.to_le_bytes());
+  }
+  hash
+}
+
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+  for &byte in bytes {
+    hash = (hash ^ u64::from(byte)).wrapping_mul(0x1000_0000_01b3);
+  }
+  hash
 }
 
 #[derive(Clone, Debug)]
@@ -628,6 +689,7 @@ pub struct ProjectionRouteIndex {
   pairs: Vec<(Vec<u8>, Vec<u32>)>,
   trigrams: Vec<(Vec<u8>, Vec<u32>)>,
   token_gram_blooms: Vec<TokenGramBloom>,
+  pattern_path_blooms: Vec<TokenGramBloom>,
 }
 
 impl ProjectionRouteIndex {
@@ -683,6 +745,13 @@ impl ProjectionRouteIndex {
     });
     payload.len(self.token_gram_blooms.len());
     for bloom in &self.token_gram_blooms {
+      payload.len(bloom.bits.len());
+      for &word in &bloom.bits {
+        payload.u64(word);
+      }
+    }
+    payload.len(self.pattern_path_blooms.len());
+    for bloom in &self.pattern_path_blooms {
       payload.len(bloom.bits.len());
       for &word in &bloom.bits {
         payload.u64(word);
@@ -757,6 +826,24 @@ impl ProjectionRouteIndex {
       }
       token_gram_blooms.push(TokenGramBloom { bits });
     }
+    let pattern_bloom_shards = reader.count(shard_count as usize)?;
+    if pattern_bloom_shards != shard_count as usize {
+      return Err(ProjectionError::InvalidData(
+        "pattern bloom count does not match shard count",
+      ));
+    }
+    let mut pattern_path_blooms = Vec::with_capacity(pattern_bloom_shards);
+    for _ in 0..pattern_bloom_shards {
+      let word_count = reader.count(MAX_ROUTE_BYTES / 8)?;
+      if word_count == 0 {
+        return Err(ProjectionError::InvalidData("pattern bloom is empty"));
+      }
+      let mut bits = Vec::with_capacity(word_count);
+      for _ in 0..word_count {
+        bits.push(reader.u64()?);
+      }
+      pattern_path_blooms.push(TokenGramBloom { bits });
+    }
     reader.finish()?;
     Ok(Self {
       snapshot,
@@ -770,6 +857,7 @@ impl ProjectionRouteIndex {
       pairs,
       trigrams,
       token_gram_blooms,
+      pattern_path_blooms,
     })
   }
 
@@ -787,6 +875,33 @@ impl ProjectionRouteIndex {
         .collect(),
       NodeCandidates::RequiredText(text) => self.route_text(text),
       NodeCandidates::RequiredSyntaxText(text) => self.route_syntax_text(text),
+      NodeCandidates::PatternStructure {
+        root_kind,
+        terminals,
+      } => route_intersection(
+        self.all_shards(),
+        std::iter::once(
+          route_lookup_kind(&self.kinds, *root_kind)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        )
+        .chain(
+          terminals
+            .iter()
+            .map(|terminal| self.route_syntax_text(&terminal.text)),
+        )
+        .chain(
+          terminals
+            .iter()
+            .filter(|terminal| {
+              terminal.kind_path.len() <= PATTERN_ROUTE_MAX_DEPTH
+                && is_structural_route_token(terminal.text.as_bytes())
+            })
+            .map(|terminal| self.route_pattern_path(terminal.text.as_bytes(), &terminal.kind_path)),
+        ),
+      ),
       NodeCandidates::RequiredPrefix(text) => self.route_text(text),
       NodeCandidates::FromDocuments(documents) => self.route_documents(documents),
       NodeCandidates::Inside { outer, .. } => self.route_nodes(outer),
@@ -884,6 +999,16 @@ impl ProjectionRouteIndex {
           .all(|gram| bloom.contains(token_gram_hash(gram)))
           .then_some(shard as u32)
       })
+      .collect()
+  }
+
+  fn route_pattern_path(&self, text: &[u8], kind_path: &[u16]) -> BTreeSet<u32> {
+    let hash = pattern_path_hash(text, kind_path.iter().copied());
+    self
+      .pattern_path_blooms
+      .iter()
+      .enumerate()
+      .filter_map(|(shard, bloom)| bloom.contains(hash).then_some(shard as u32))
       .collect()
   }
 }
@@ -1510,7 +1635,10 @@ impl ProjectionBuilder {
         for token in identifier_tokens(leaf) {
           push_unique_rank(self.tokens.entry(token).or_default(), rank);
         }
-        if is_indexed_syntax_atom(leaf.as_bytes()) {
+        if (kind.named || is_indexed_syntax_atom(leaf.as_bytes()))
+          && !leaf.is_empty()
+          && leaf.len() <= 128
+        {
           push_unique_rank(
             self.tokens.entry(leaf.as_bytes().to_vec()).or_default(),
             rank,
@@ -2356,6 +2484,54 @@ impl ProjectionIndex {
     self.nodes_and_ancestors(leaves)
   }
 
+  fn nodes_matching_pattern_structure(
+    &self,
+    root_kind: u16,
+    terminals: &[crate::query::PatternTerminalPath],
+  ) -> Result<NodePosting, ProjectionError> {
+    let mut roots = self.kind_nodes(root_kind);
+    for terminal in terminals {
+      let Some(leaves) = self.token_posting(terminal.text.as_bytes()) else {
+        return Ok(NodePosting(PostingSet::empty(Arc::clone(
+          &self.node_universe,
+        ))));
+      };
+      let mut selected = Vec::new();
+      for &leaf in leaves {
+        let mut rank = leaf;
+        let mut matched = true;
+        for (index, &expected_kind) in terminal.kind_path.iter().rev().enumerate() {
+          let node = &self.payload.nodes[rank as usize];
+          if node.runtime_kind != expected_kind {
+            matched = false;
+            break;
+          }
+          if index + 1 < terminal.kind_path.len() {
+            let Some(parent) = node.parent else {
+              matched = false;
+              break;
+            };
+            rank = parent;
+          }
+        }
+        if matched {
+          selected.push(rank);
+        }
+      }
+      selected.sort_unstable();
+      selected.dedup();
+      let terminal_roots = NodePosting(
+        PostingSet::from_sorted_ranks(Arc::clone(&self.node_universe), selected)
+          .expect("pattern paths resolve to sorted in-range root ranks"),
+      );
+      roots = roots.intersection(&terminal_roots)?;
+      if roots.is_empty() {
+        break;
+      }
+    }
+    Ok(roots)
+  }
+
   fn nodes_and_ancestors(&self, leaves: impl IntoIterator<Item = u32>) -> NodePosting {
     let mut selected = vec![false; self.payload.nodes.len()];
     for leaf in leaves {
@@ -2830,6 +3006,10 @@ impl ProjectionIndex {
       NodeCandidates::Kind(kind) => Ok(self.kind_nodes(*kind)),
       NodeCandidates::RequiredText(text) => Ok(self.nodes_containing_text(text)),
       NodeCandidates::RequiredSyntaxText(text) => Ok(self.nodes_containing_syntax_text(text)),
+      NodeCandidates::PatternStructure {
+        root_kind,
+        terminals,
+      } => self.nodes_matching_pattern_structure(*root_kind, terminals),
       NodeCandidates::RequiredPrefix(prefix) => {
         Ok(self.nodes_starting_with_token(prefix.as_bytes()))
       }
@@ -3747,7 +3927,6 @@ fn validate_text_payload(payload: &ProjectionPayload) -> Result<(), ProjectionEr
   for token in &payload.tokens {
     if token.token.is_empty()
       || token.token.len() > 128
-      || (token.token.len() < 3 && !is_indexed_syntax_atom(&token.token))
       || previous_token.is_some_and(|previous| previous >= token.token.as_slice())
       || !strictly_sorted(&token.nodes)
       || token

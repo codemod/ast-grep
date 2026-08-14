@@ -162,7 +162,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       "first_page_complete": child_report["first_page_complete"],
       "repositories_considered": child_report["repositories_considered"],
       "repositories_opened": child_report["repositories_opened"],
+      "repositories_with_work": child_report["repositories_with_work"],
       "shards_opened": child_report["shards_opened"],
+      "shards_routed": child_report["shards_routed"],
+      "shards_with_candidates": child_report["shards_with_candidates"],
       "candidates_verified_before_first_page": child_report["candidates_verified_before_first_page"],
       "bytes_before_first_page": child_report["bytes_before_first_page"],
       "parity_passed": child_report["parity_passed"],
@@ -225,7 +228,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     "bytes_before_first_page": max_u64(&query_reports, "bytes_before_first_page"),
     "repositories_considered": max_u64(&query_reports, "repositories_considered"),
     "repositories_opened": max_u64(&query_reports, "repositories_opened"),
+    "repositories_with_work": max_u64(&query_reports, "repositories_with_work"),
     "shards_opened": max_u64(&query_reports, "shards_opened"),
+    "shards_routed": max_u64(&query_reports, "shards_routed"),
+    "shards_with_candidates": max_u64(&query_reports, "shards_with_candidates"),
     "candidates_verified_before_first_page": max_u64(&query_reports, "candidates_verified_before_first_page"),
     "per_language_first_page_p95_max_ms": per_language.values().copied().fold(0.0, f64::max),
     "per_language_first_page_p95_min_ms": per_language.values().copied().fold(f64::INFINITY, f64::min),
@@ -404,7 +410,10 @@ fn run_child(
     "first_page_complete": 1,
     "repositories_considered": manifest.repositories.len(),
     "repositories_opened": final_page.repositories_opened,
+    "repositories_with_work": final_page.repositories_with_work,
     "shards_opened": final_page.shards_opened,
+    "shards_routed": final_page.shards_routed,
+    "shards_with_candidates": final_page.shards_with_candidates,
     "candidates_verified_before_first_page": final_page.candidates,
     "bytes_before_first_page": final_page.bytes,
     "parity_passed": u64::from(env::var_os("AST_GREP_PUBLIC_SKIP_ORACLE").is_none()),
@@ -417,7 +426,10 @@ fn run_child(
 struct PageMetrics {
   matches: u64,
   repositories_opened: u64,
+  repositories_with_work: u64,
   shards_opened: u64,
+  shards_routed: u64,
+  shards_with_candidates: u64,
   candidates: u64,
   bytes: u64,
 }
@@ -452,7 +464,12 @@ fn run_first_page(
     let completed = report.completion().metrics();
     metrics.matches += completed.matches_emitted;
     metrics.repositories_opened += 1;
-    metrics.shards_opened += report.plan().steps().len() as u64;
+    if completed.projection_shards_consulted > 0 || completed.files_examined > 0 {
+      metrics.repositories_with_work += 1;
+    }
+    metrics.shards_opened += completed.projection_shards_consulted;
+    metrics.shards_routed += completed.routed_projection_shards;
+    metrics.shards_with_candidates += completed.projection_shards_with_candidates;
     metrics.candidates += completed.candidates_examined;
     metrics.bytes += completed.bytes_touched;
   }
