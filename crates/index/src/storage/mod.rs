@@ -4,8 +4,9 @@ mod manifest;
 mod pack;
 mod snapshot;
 
+pub(crate) use manifest::ProjectionRecord;
 pub(crate) use snapshot::QueryDocumentMetadata;
 pub use snapshot::{
-  SnapshotDocument, SnapshotFile, SnapshotReader, SnapshotStore, SnapshotWriter,
-  StorageByteAccounting, StorageError,
+  PreparedProjection, PreparedSource, SnapshotDocument, SnapshotFile, SnapshotReader,
+  SnapshotStore, SnapshotWriter, StorageByteAccounting, StorageError,
 };

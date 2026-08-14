@@ -10,8 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use thiserror::Error;
 
-const NODE_BYTES: usize = 81;
-pub(crate) const MAX_SOURCE_BYTES: usize = 1 << 30;
+pub(crate) const MAX_SOURCE_BYTES: usize = crate::discovery::MAX_INDEXED_FILE_BYTES - 1;
 const MAX_NODES: usize = 20_000_000;
 const MAX_DICTIONARY_ENTRIES: usize = 1_000_000;
 pub(crate) const MAX_STRING_BYTES: usize = 1 << 20;
@@ -75,7 +74,7 @@ pub(crate) fn encode<L: ast_grep_core::Language>(document: &IndexedDoc<L>) -> Ve
     .as_str()
     .len()
     .saturating_add(document.source.len())
-    .saturating_add(document.arena.nodes.len().saturating_mul(NODE_BYTES));
+    .saturating_add(document.arena.nodes.len().saturating_mul(20));
   let mut output = vec![0; HEADER_LEN];
   output.reserve(estimated_payload);
   output.extend_from_slice(document.identity.language_key.as_str().as_bytes());
@@ -87,34 +86,27 @@ pub(crate) fn encode<L: ast_grep_core::Language>(document: &IndexedDoc<L>) -> Ve
   for field in &document.arena.fields {
     write_string(&mut output, &field.name);
   }
-  for node in &document.arena.nodes {
+  let mut previous_start = 0;
+  for (ordinal, node) in document.arena.nodes.iter().enumerate() {
+    let ordinal = ordinal as u32;
     for value in [
       node.parent_delta,
-      node.subtree_end,
-      node.first_child,
-      node.next_sibling,
-      node.previous_sibling,
-      node.next_observable,
-      node.previous_observable,
-      node.next_all_start,
-      node.previous_all_start,
+      node.subtree_end - ordinal,
+      backward_delta(ordinal, node.previous_sibling),
+      forward_delta(ordinal, node.next_observable),
+      backward_delta(ordinal, node.previous_observable),
+      forward_delta(ordinal, node.next_all_start),
+      backward_delta(ordinal, node.previous_all_start),
       node.child_count,
       node.kind,
-      node.field,
+      node.field.wrapping_add(1),
+      node.start_byte - previous_start,
+      node.end_byte - node.start_byte,
     ] {
-      output.extend_from_slice(&value.to_le_bytes());
-    }
-    output.extend_from_slice(&node.start_byte.to_le_bytes());
-    output.extend_from_slice(&node.end_byte.to_le_bytes());
-    for value in [
-      node.start_row,
-      node.start_column,
-      node.end_row,
-      node.end_column,
-    ] {
-      output.extend_from_slice(&value.to_le_bytes());
+      write_varint(&mut output, value);
     }
     output.push(node.flags);
+    previous_start = node.start_byte;
   }
 
   let payload_checksum = checksum::digest(&output[HEADER_LEN..]);
@@ -142,12 +134,29 @@ pub(crate) fn decode<L: LanguageExt>(
   lang: L,
   expected: &ParseIdentity,
 ) -> Result<IndexedDoc<L>, DocumentFormatError> {
+  decode_inner(bytes, lang, expected, true)
+}
+
+pub(crate) fn decode_trusted<L: LanguageExt>(
+  bytes: &[u8],
+  lang: L,
+  expected: &ParseIdentity,
+) -> Result<IndexedDoc<L>, DocumentFormatError> {
+  decode_inner(bytes, lang, expected, false)
+}
+
+fn decode_inner<L: LanguageExt>(
+  bytes: &[u8],
+  lang: L,
+  expected: &ParseIdentity,
+  verify_digests: bool,
+) -> Result<IndexedDoc<L>, DocumentFormatError> {
   let header = Header::read(bytes)?;
   check_limits(&header, bytes.len())?;
   let payload = bytes
     .get(HEADER_LEN..)
     .ok_or(DocumentFormatError::Truncated)?;
-  if checksum::digest(payload) != header.payload_checksum {
+  if verify_digests && checksum::digest(payload) != header.payload_checksum {
     return Err(DocumentFormatError::ChecksumMismatch);
   }
   check_identity(&header, expected)?;
@@ -161,7 +170,7 @@ pub(crate) fn decode<L: LanguageExt>(
     });
   }
   let source_bytes = reader.bytes(header.source_len as usize)?;
-  if checksum::digest(source_bytes) != header.source_hash {
+  if verify_digests && checksum::digest(source_bytes) != header.source_hash {
     return Err(DocumentFormatError::SourceHashMismatch);
   }
   let source = std::str::from_utf8(source_bytes)
@@ -220,34 +229,62 @@ pub(crate) fn decode<L: LanguageExt>(
   }
 
   let mut nodes = Vec::with_capacity(header.node_count as usize);
-  for _ in 0..header.node_count {
+  let mut previous_start = 0u32;
+  for ordinal in 0..header.node_count {
+    let parent_delta = reader.varint()?;
+    let subtree_size = reader.varint()?;
+    let previous_sibling_delta = reader.varint()?;
+    let next_observable_delta = reader.varint()?;
+    let previous_observable_delta = reader.varint()?;
+    let next_all_delta = reader.varint()?;
+    let previous_all_delta = reader.varint()?;
+    let child_count = reader.varint()?;
+    let kind = reader.varint()?;
+    let field = reader.varint()?.wrapping_sub(1);
+    let start_byte = previous_start
+      .checked_add(reader.varint()?)
+      .ok_or(DocumentFormatError::InvalidData("node start overflow"))?;
+    let end_byte = start_byte
+      .checked_add(reader.varint()?)
+      .ok_or(DocumentFormatError::InvalidData("node end overflow"))?;
     nodes.push(PackedNode {
-      parent_delta: reader.u32()?,
-      subtree_end: reader.u32()?,
-      first_child: reader.u32()?,
-      next_sibling: reader.u32()?,
-      previous_sibling: reader.u32()?,
-      next_observable: reader.u32()?,
-      previous_observable: reader.u32()?,
-      next_all_start: reader.u32()?,
-      previous_all_start: reader.u32()?,
-      child_count: reader.u32()?,
-      kind: reader.u32()?,
-      field: reader.u32()?,
-      start_byte: reader.u64()?,
-      end_byte: reader.u64()?,
-      start_row: reader.u32()?,
-      start_column: reader.u32()?,
-      end_row: reader.u32()?,
-      end_column: reader.u32()?,
+      parent_delta,
+      subtree_end: ordinal
+        .checked_add(subtree_size)
+        .ok_or(DocumentFormatError::InvalidData("subtree end overflow"))?,
+      first_child: NONE,
+      next_sibling: NONE,
+      previous_sibling: decode_backward(ordinal, previous_sibling_delta)?,
+      next_observable: decode_forward(ordinal, next_observable_delta)?,
+      previous_observable: decode_backward(ordinal, previous_observable_delta)?,
+      next_all_start: decode_forward(ordinal, next_all_delta)?,
+      previous_all_start: decode_backward(ordinal, previous_all_delta)?,
+      child_count,
+      kind,
+      field,
+      start_byte,
+      end_byte,
       flags: reader.u8()?,
     });
+    previous_start = start_byte;
   }
   if !reader.is_empty() {
     return Err(DocumentFormatError::InvalidData("trailing bytes"));
   }
 
+  restore_derived_links(&mut nodes)?;
   validate_arena(&source, &nodes, &kinds, &fields)?;
+  let newline_offsets = source
+    .bytes()
+    .enumerate()
+    .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset as u32))
+    .collect();
+  let mut fields_by_runtime_id: Vec<_> = fields
+    .iter()
+    .enumerate()
+    .map(|(ordinal, field)| (field.runtime_id, ordinal as u32))
+    .collect();
+  fields_by_runtime_id.sort_unstable();
   Ok(IndexedDoc::from_parts(
     lang,
     Arc::new(source),
@@ -255,6 +292,8 @@ pub(crate) fn decode<L: LanguageExt>(
       nodes,
       kinds,
       fields,
+      fields_by_runtime_id,
+      newline_offsets,
     }),
     expected.clone(),
     DocumentOrdinal::new(header.document_ordinal),
@@ -323,6 +362,11 @@ pub(crate) fn storage_chunks(bytes: &[u8]) -> Vec<&[u8]> {
   .collect()
 }
 
+pub(crate) fn encoded_source_len(bytes: &[u8]) -> Result<u32, DocumentFormatError> {
+  let header = Header::read(bytes)?;
+  u32::try_from(header.source_len).map_err(|_| DocumentFormatError::LimitExceeded("source bytes"))
+}
+
 fn check_identity(header: &Header, expected: &ParseIdentity) -> Result<(), DocumentFormatError> {
   for (actual, expected, label) in [
     (
@@ -365,13 +409,9 @@ fn check_limits(header: &Header, total_bytes: usize) -> Result<(), DocumentForma
   if header.language_len as usize > MAX_STRING_BYTES {
     return Err(DocumentFormatError::LimitExceeded("language key"));
   }
-  let node_bytes = (header.node_count as usize)
-    .checked_mul(NODE_BYTES)
-    .ok_or(DocumentFormatError::LimitExceeded("declared lengths"))?;
   let fixed_minimum = HEADER_LEN
     .checked_add(header.language_len as usize)
     .and_then(|size| size.checked_add(source_len))
-    .and_then(|size| size.checked_add(node_bytes))
     .ok_or(DocumentFormatError::LimitExceeded("declared lengths"))?;
   if fixed_minimum > total_bytes {
     return Err(DocumentFormatError::Truncated);
@@ -388,11 +428,6 @@ fn validate_arena(
   if nodes.is_empty() {
     return Err(DocumentFormatError::InvalidData("empty node arena"));
   }
-  let expected_newlines: Vec<_> = source
-    .bytes()
-    .enumerate()
-    .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset as u64))
-    .collect();
   if nodes[0].parent_delta != 0 || nodes[0].subtree_end as usize != nodes.len() {
     return Err(DocumentFormatError::InvalidData("invalid root topology"));
   }
@@ -425,20 +460,6 @@ fn validate_arena(
     {
       return Err(DocumentFormatError::InvalidData("invalid node range"));
     }
-    validate_position(
-      start,
-      node.start_row,
-      node.start_column,
-      source.len(),
-      &expected_newlines,
-    )?;
-    validate_position(
-      end,
-      node.end_row,
-      node.end_column,
-      source.len(),
-      &expected_newlines,
-    )?;
 
     let subtree_end = node.subtree_end as usize;
     if subtree_end <= ordinal || subtree_end > nodes.len() {
@@ -551,28 +572,69 @@ fn validate_arena(
   Ok(())
 }
 
-fn validate_position(
-  offset: usize,
-  row: u32,
-  column: u32,
-  source_len: usize,
-  newline_offsets: &[u64],
-) -> Result<(), DocumentFormatError> {
-  let row = row as usize;
-  if row > newline_offsets.len() {
-    return Err(DocumentFormatError::InvalidData("invalid node position"));
-  }
-  let line_start = row
-    .checked_sub(1)
-    .and_then(|previous| newline_offsets.get(previous))
-    .map_or(0, |newline| *newline as usize + 1);
-  let line_end = newline_offsets
-    .get(row)
-    .map_or(source_len, |newline| *newline as usize);
-  if offset < line_start || offset > line_end || offset - line_start != column as usize {
-    return Err(DocumentFormatError::InvalidData("invalid node position"));
+fn restore_derived_links(nodes: &mut [PackedNode]) -> Result<(), DocumentFormatError> {
+  for ordinal in 0..nodes.len() {
+    if nodes[ordinal].child_count != 0 {
+      nodes[ordinal].first_child =
+        u32::try_from(ordinal + 1).map_err(|_| DocumentFormatError::LimitExceeded("node count"))?;
+    }
+    if ordinal == 0 || nodes[ordinal].parent_delta == 0 {
+      continue;
+    }
+    let parent = ordinal
+      .checked_sub(nodes[ordinal].parent_delta as usize)
+      .ok_or(DocumentFormatError::InvalidData("invalid parent delta"))?;
+    let candidate = nodes[ordinal].subtree_end as usize;
+    if candidate < nodes[parent].subtree_end as usize {
+      let candidate_parent = candidate
+        .checked_sub(nodes[candidate].parent_delta as usize)
+        .ok_or(DocumentFormatError::InvalidData("invalid sibling parent"))?;
+      if candidate_parent == parent {
+        nodes[ordinal].next_sibling = candidate as u32;
+      }
+    }
   }
   Ok(())
+}
+
+fn forward_delta(ordinal: u32, target: u32) -> u32 {
+  if target == NONE { 0 } else { target - ordinal }
+}
+
+fn backward_delta(ordinal: u32, target: u32) -> u32 {
+  if target == NONE { 0 } else { ordinal - target }
+}
+
+fn decode_forward(ordinal: u32, delta: u32) -> Result<u32, DocumentFormatError> {
+  if delta == 0 {
+    Ok(NONE)
+  } else {
+    ordinal
+      .checked_add(delta)
+      .ok_or(DocumentFormatError::InvalidData(
+        "forward node link overflow",
+      ))
+  }
+}
+
+fn decode_backward(ordinal: u32, delta: u32) -> Result<u32, DocumentFormatError> {
+  if delta == 0 {
+    Ok(NONE)
+  } else {
+    ordinal
+      .checked_sub(delta)
+      .ok_or(DocumentFormatError::InvalidData(
+        "backward node link overflow",
+      ))
+  }
+}
+
+pub(crate) fn write_varint(output: &mut Vec<u8>, mut value: u32) {
+  while value >= 0x80 {
+    output.push((value as u8 & 0x7f) | 0x80);
+    value >>= 7;
+  }
+  output.push(value as u8);
 }
 
 fn write_string(output: &mut Vec<u8>, value: &str) {
@@ -626,6 +688,22 @@ impl<'a> Reader<'a> {
     Ok(self.bytes(1)?[0])
   }
 
+  fn varint(&mut self) -> Result<u32, DocumentFormatError> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+      let byte = self.u8()?;
+      let payload = u32::from(byte & 0x7f);
+      if shift == 28 && payload > 0x0f {
+        return Err(DocumentFormatError::InvalidData("varint overflow"));
+      }
+      value |= payload << shift;
+      if byte & 0x80 == 0 {
+        return Ok(value);
+      }
+    }
+    Err(DocumentFormatError::InvalidData("unterminated varint"))
+  }
+
   pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], DocumentFormatError> {
     Ok(self.bytes(N)?.try_into().expect("slice length was checked"))
   }
@@ -668,10 +746,6 @@ mod tests {
       field: NONE,
       start_byte: 0,
       end_byte: 1,
-      start_row: 0,
-      start_column: 0,
-      end_row: 0,
-      end_column: 1,
       flags: NAMED,
     }
   }

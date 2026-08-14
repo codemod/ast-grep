@@ -1,19 +1,20 @@
 use super::manifest::{
   BlockLocation, DocumentRecord, FileRecord, MANIFEST_VERSION, Manifest, ManifestPointer,
-  ProjectionRecord,
+  ProjectionRecord, ProjectionRouteRecord,
 };
 use super::pack::{self, StagingPack};
 use crate::format::checksum;
 use crate::{
-  ContentHash, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey, ProjectionAvailability,
-  ProjectionError, ProjectionIndex, RepositoryId, Snapshot, SnapshotId,
+  ContentHash, DocumentCoordinate, DocumentOrdinal, FileKey, FileOrdinal, LanguageKey,
+  ProjectionAvailability, ProjectionError, ProjectionIndex, ProjectionRouteIndex, RepositoryId,
+  Snapshot, SnapshotId,
 };
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 const CURRENT_POINTER: &str = "CURRENT";
@@ -81,6 +82,17 @@ pub enum StorageError {
     /// Document that was searched.
     document: DocumentOrdinal,
   },
+  /// This snapshot stores the exact graph CST instead of a duplicate canonical arena.
+  #[error("canonical document is unavailable for file {file}, document {document}")]
+  CanonicalDocumentUnavailable {
+    /// File whose graph projection is canonical.
+    file: FileOrdinal,
+    /// File-local document ordinal.
+    document: DocumentOrdinal,
+  },
+  /// A canonical-only update path cannot preserve a projection-native snapshot.
+  #[error("projection-native snapshot requires projection-aware rebuild")]
+  ProjectionNativeRebuildRequired,
   /// A present rebuildable projection failed checked decoding or completeness validation.
   #[error("invalid search projection: {0}")]
   Projection(#[from] ProjectionError),
@@ -153,6 +165,7 @@ impl SnapshotStore {
       staging,
       files: Vec::new(),
       projections: Vec::new(),
+      projection_routes: Vec::new(),
       _lease: lease,
     })
   }
@@ -255,7 +268,70 @@ pub struct SnapshotWriter {
   staging: StagingPack,
   files: Vec<PendingFile>,
   projections: Vec<PendingProjection>,
+  projection_routes: Vec<PendingProjectionRoute>,
   _lease: WriterLease,
+}
+
+/// An encoded and compressed immutable projection ready for ordered publication.
+pub struct PreparedProjection {
+  binding: crate::ProjectionBinding,
+  graph_block: pack::PreparedBlock,
+  text_block: pack::PreparedBlock,
+}
+
+impl PreparedProjection {
+  /// Encodes, checksums, and compresses a projection without touching a snapshot writer.
+  ///
+  /// Ingestion adapters can call this in bounded worker threads, then publish
+  /// prepared blocks in deterministic shard order.
+  pub fn new(projection: &ProjectionIndex) -> Result<Self, StorageError> {
+    let graph_block = pack::PreparedBlock::new(projection.cached_graph_encoding()?)?;
+    let text_block = pack::PreparedBlock::new(&projection.text_encoding(graph_block.hash())?)?;
+    Ok(Self {
+      binding: projection.binding().clone(),
+      graph_block,
+      text_block,
+    })
+  }
+}
+
+/// An encoded and compressed source block ready for ordered publication.
+pub struct PreparedSource {
+  content_hash: ContentHash,
+  source_bytes: u32,
+  block: pack::PreparedBlock,
+}
+
+impl PreparedSource {
+  /// Checksums and compresses source without touching a snapshot writer.
+  ///
+  /// Ingestion adapters can call this in bounded worker threads, then publish
+  /// prepared blocks in deterministic file order.
+  pub fn new(source: &str) -> Result<Self, StorageError> {
+    if source.is_empty() {
+      return Err(StorageError::InvalidManifest(
+        "projection-native source must not be empty",
+      ));
+    }
+    let source_bytes = u32::try_from(source.len())
+      .map_err(|_| StorageError::InvalidManifest("source is too large"))?;
+    let block = pack::PreparedBlock::new(source.as_bytes())?;
+    Ok(Self {
+      content_hash: ContentHash::new(block.hash()),
+      source_bytes,
+      block,
+    })
+  }
+
+  /// Returns the exact hash of the uncompressed source bytes.
+  pub const fn content_hash(&self) -> ContentHash {
+    self.content_hash
+  }
+
+  /// Returns the number of uncompressed source bytes.
+  pub const fn source_bytes(&self) -> u32 {
+    self.source_bytes
+  }
 }
 
 impl SnapshotWriter {
@@ -363,6 +439,7 @@ impl SnapshotWriter {
       let hash = checksum::digest(&bytes);
       let byte_len = u64::try_from(bytes.len())
         .map_err(|_| StorageError::InvalidManifest("document is too large"))?;
+      let source_bytes = crate::format::encoded_source_len(&bytes).unwrap_or(0);
       let mut blocks = Vec::new();
       for chunk in crate::format::storage_chunks(&bytes) {
         let chunk_hash = checksum::digest(chunk);
@@ -383,9 +460,115 @@ impl SnapshotWriter {
       records.push(DocumentRecord {
         ordinal: document,
         language: document_language,
+        canonical: true,
         hash,
         byte_len,
+        source_bytes,
+        source_block: (source_bytes > 0).then_some(1),
         blocks,
+      });
+    }
+    if records.is_empty() {
+      return Err(StorageError::InvalidManifest(
+        "an indexed file must contain a document",
+      ));
+    }
+    self.files.push(PendingFile {
+      ordinal,
+      key,
+      language,
+      content_hash,
+      documents: records,
+    });
+    Ok(())
+  }
+
+  /// Adds source plus document identities for a projection-complete file.
+  ///
+  /// The exact graph projection is the canonical CST in this mode. Source is
+  /// stored once and a duplicate binary arena is omitted. Publication fails if
+  /// any declared document is not covered by a projection.
+  pub fn add_projection_native_file<I>(
+    &mut self,
+    ordinal: FileOrdinal,
+    key: FileKey,
+    language: LanguageKey,
+    content_hash: ContentHash,
+    source: &str,
+    documents: I,
+  ) -> Result<(), StorageError>
+  where
+    I: IntoIterator<Item = (DocumentOrdinal, LanguageKey)>,
+  {
+    let prepared = PreparedSource::new(source)?;
+    self.add_prepared_projection_native_file(
+      ordinal,
+      key,
+      language,
+      content_hash,
+      &prepared,
+      documents,
+    )
+  }
+
+  /// Adds a projection-complete file whose source was prepared by a worker.
+  pub fn add_prepared_projection_native_file<I>(
+    &mut self,
+    ordinal: FileOrdinal,
+    key: FileKey,
+    language: LanguageKey,
+    content_hash: ContentHash,
+    prepared: &PreparedSource,
+    documents: I,
+  ) -> Result<(), StorageError>
+  where
+    I: IntoIterator<Item = (DocumentOrdinal, LanguageKey)>,
+  {
+    if ordinal.get() as usize != self.files.len() {
+      return Err(StorageError::InvalidManifest(
+        "file ordinals must be dense and ordered",
+      ));
+    }
+    if prepared.content_hash != content_hash {
+      return Err(StorageError::InvalidManifest(
+        "projection-native source hash does not match file content hash",
+      ));
+    }
+    if prepared.block.decoded_len() != u64::from(prepared.source_bytes) {
+      return Err(StorageError::InvalidManifest(
+        "prepared source length does not match source block",
+      ));
+    }
+    let source_bytes = prepared.source_bytes;
+    let source_hash = *prepared.content_hash.as_bytes();
+    let source_block = if let Some(existing) = self.reusable.get(&source_hash) {
+      let existing_bytes = pack::read_block(
+        &self.store.root.join("packs").join(&existing.pack),
+        existing,
+      )?;
+      if existing_bytes != prepared.block.decode()? {
+        return Err(StorageError::HashCollision);
+      }
+      existing.clone()
+    } else {
+      self.staging.insert_prepared(&prepared.block)?
+    };
+    let mut records = Vec::new();
+    for (expected, (document, document_language)) in documents.into_iter().enumerate() {
+      if document.get() as usize != expected {
+        return Err(StorageError::InvalidManifest(
+          "document ordinals must be dense and ordered",
+        ));
+      }
+      records.push(DocumentRecord {
+        ordinal: document,
+        language: document_language,
+        canonical: false,
+        hash: [0; 32],
+        byte_len: 0,
+        source_bytes,
+        source_block: Some(0),
+        blocks: vec![source_block.clone()],
       });
     }
     if records.is_empty() {
@@ -408,27 +591,116 @@ impl SnapshotWriter {
   /// Projection coverage may be partial while staging, but a reader requesting
   /// it as complete will reject it rather than silently lose candidates.
   pub fn add_projection(&mut self, projection: &ProjectionIndex) -> Result<(), StorageError> {
-    let binding = projection.binding();
-    binding.validate_complete(
-      self.snapshot,
-      self.generation(),
-      binding.language(),
-      binding.coverage(),
-    )?;
-    if self
-      .projections
-      .iter()
-      .any(|pending| pending.binding.language() == binding.language())
-    {
+    let prepared = PreparedProjection::new(projection)?;
+    self.add_prepared_projection(&prepared)
+  }
+
+  /// Adds a projection already encoded and compressed by a bounded ingestion worker.
+  pub fn add_prepared_projection(
+    &mut self,
+    prepared: &PreparedProjection,
+  ) -> Result<(), StorageError> {
+    let binding = &prepared.binding;
+    binding.validate_identity(self.snapshot, self.generation(), binding.language())?;
+    if self.projections.iter().any(|pending| {
+      pending.binding.language() == binding.language()
+        && sorted_intersects(
+          pending.binding.document_coverage(),
+          binding.document_coverage(),
+        )
+    }) {
       return Err(StorageError::InvalidManifest(
-        "duplicate language projection",
+        "overlapping language projection shard documents",
       ));
     }
-    let bytes = projection.try_encode()?;
-    let hash = checksum::digest(&bytes);
-    let block = self.staging.insert(hash, &bytes)?;
+    let graph_block = self.staging.insert_prepared(&prepared.graph_block)?;
+    let text_block = self.staging.insert_prepared(&prepared.text_block)?;
     self.projections.push(PendingProjection {
       binding: binding.clone(),
+      graph_block,
+      text_block,
+    });
+    Ok(())
+  }
+
+  pub(crate) fn reuse_projection(
+    &mut self,
+    record: &ProjectionRecord,
+    binding: crate::ProjectionBinding,
+  ) -> Result<(), StorageError> {
+    binding.validate_identity(self.snapshot, self.generation(), binding.language())?;
+    if !record
+      .binding
+      .rebound(self.snapshot, self.generation())
+      .eq(&binding)
+    {
+      return Err(StorageError::InvalidManifest(
+        "reused projection changes immutable binding content",
+      ));
+    }
+    let previous = self.previous.as_ref().ok_or(StorageError::InvalidManifest(
+      "cannot reuse a projection without a base snapshot",
+    ))?;
+    if !previous.projections.iter().any(|candidate| {
+      candidate.binding == record.binding
+        && candidate.graph_block.hash == record.graph_block.hash
+        && candidate.text_block.hash == record.text_block.hash
+    }) {
+      return Err(StorageError::InvalidManifest(
+        "reused projection is not part of the base snapshot",
+      ));
+    }
+    if self.projections.iter().any(|pending| {
+      pending.binding.language() == binding.language()
+        && sorted_intersects(
+          pending.binding.document_coverage(),
+          binding.document_coverage(),
+        )
+    }) {
+      return Err(StorageError::InvalidManifest(
+        "overlapping language projection shard documents",
+      ));
+    }
+    self.projections.push(PendingProjection {
+      binding,
+      graph_block: record.graph_block.clone(),
+      text_block: record.text_block.clone(),
+    });
+    Ok(())
+  }
+
+  /// Adds one compact global term-to-shard routing block for a language.
+  pub fn add_projection_route(&mut self, route: &ProjectionRouteIndex) -> Result<(), StorageError> {
+    if route.snapshot() != self.snapshot || route.generation() != self.generation() {
+      return Err(StorageError::InvalidManifest(
+        "projection route identity mismatch",
+      ));
+    }
+    if self
+      .projection_routes
+      .iter()
+      .any(|pending| pending.language == *route.language())
+    {
+      return Err(StorageError::InvalidManifest("duplicate projection route"));
+    }
+    let stored_shard_hashes: Vec<_> = self
+      .projections
+      .iter()
+      .filter(|pending| pending.binding.language() == route.language())
+      .map(|pending| pending.graph_block.hash)
+      .collect();
+    if route.shard_hashes() != stored_shard_hashes {
+      return Err(StorageError::InvalidManifest(
+        "projection route shard order differs from stored projections",
+      ));
+    }
+    let bytes = route.encode();
+    let hash = checksum::digest(&bytes);
+    let block = self.staging.insert(hash, &bytes)?;
+    self.projection_routes.push(PendingProjectionRoute {
+      language: route.language().clone(),
+      coverage: route.coverage().to_vec(),
+      shard_hashes: route.shard_hashes().to_vec(),
       block,
     });
     Ok(())
@@ -478,10 +750,27 @@ impl SnapshotWriter {
       .projections
       .into_iter()
       .map(|projection| {
-        referenced_packs.insert(projection.block.pack.clone());
+        referenced_packs.insert(projection.graph_block.pack.clone());
+        referenced_packs.insert(projection.text_block.pack.clone());
         ProjectionRecord {
           binding: projection.binding,
-          block: projection.block,
+          graph_block: projection.graph_block,
+          text_block: projection.text_block,
+        }
+      })
+      .collect();
+    let projection_routes: Vec<_> = self
+      .projection_routes
+      .into_iter()
+      .map(|route| {
+        referenced_packs.insert(route.block.pack.clone());
+        ProjectionRouteRecord {
+          snapshot: self.snapshot,
+          generation,
+          language: route.language,
+          coverage: route.coverage,
+          shard_hashes: route.shard_hashes,
+          block: route.block,
         }
       })
       .collect();
@@ -507,6 +796,7 @@ impl SnapshotWriter {
       files,
       packs,
       projections,
+      projection_routes,
     };
     validate_manifest(&self.store, &manifest)?;
     let actual_generation = self.store.current_generation()?;
@@ -560,6 +850,9 @@ impl SnapshotWriter {
 pub struct SnapshotReader {
   root: PathBuf,
   manifest: Arc<Manifest>,
+  query_catalog: Arc<SnapshotQueryCatalog>,
+  pack_files: Arc<Mutex<HashMap<String, Arc<Mutex<File>>>>>,
+  projection_routes: Arc<Mutex<HashMap<LanguageKey, Arc<ProjectionRouteIndex>>>>,
 }
 
 /// Immutable catalog metadata for one document in a pinned snapshot.
@@ -631,14 +924,110 @@ pub(crate) struct QueryDocumentMetadata {
   pub(crate) content_hash: ContentHash,
   pub(crate) document: DocumentOrdinal,
   pub(crate) encoded_bytes: u64,
+  pub(crate) source_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SnapshotQueryCatalog {
+  documents: BTreeMap<LanguageKey, Arc<[QueryDocumentMetadata]>>,
+  projection_shards: BTreeMap<LanguageKey, Arc<[ProjectionRecord]>>,
+  projection_errors: BTreeMap<LanguageKey, ProjectionCatalogError>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProjectionCatalogError {
+  PartialCoverage { expected: u32, actual: u32 },
+  FileCoverage,
+}
+
+impl SnapshotQueryCatalog {
+  fn from_manifest(manifest: &Manifest) -> Self {
+    let mut documents: BTreeMap<LanguageKey, Vec<QueryDocumentMetadata>> = BTreeMap::new();
+    for file in &manifest.files {
+      for document in &file.documents {
+        documents
+          .entry(document.language.clone())
+          .or_default()
+          .push(QueryDocumentMetadata {
+            file: file.ordinal,
+            file_key: file.key,
+            content_hash: file.content_hash,
+            document: document.ordinal,
+            encoded_bytes: document.byte_len,
+            source_bytes: u64::from(document.source_bytes),
+          });
+      }
+    }
+    let documents: BTreeMap<LanguageKey, Arc<[QueryDocumentMetadata]>> = documents
+      .into_iter()
+      .map(|(language, documents)| (language, Arc::from(documents)))
+      .collect();
+
+    let mut projection_shards: BTreeMap<LanguageKey, Vec<ProjectionRecord>> = BTreeMap::new();
+    for projection in &manifest.projections {
+      projection_shards
+        .entry(projection.binding.language().clone())
+        .or_default()
+        .push(projection.clone());
+    }
+    let projection_shards: BTreeMap<_, Arc<[ProjectionRecord]>> = projection_shards
+      .into_iter()
+      .map(|(language, projections)| (language, Arc::from(projections)))
+      .collect();
+
+    let mut projection_errors = BTreeMap::new();
+    for (language, projections) in &projection_shards {
+      let expected_documents: Vec<_> = documents
+        .get(language)
+        .into_iter()
+        .flat_map(|documents| documents.iter())
+        .map(|metadata| DocumentCoordinate::new(metadata.file, metadata.document))
+        .collect();
+      let expected_files: BTreeSet<_> = expected_documents
+        .iter()
+        .map(|coordinate| coordinate.file())
+        .collect();
+      let mut actual_documents: Vec<_> = projections
+        .iter()
+        .flat_map(|projection| projection.binding.document_coverage().iter().copied())
+        .collect();
+      actual_documents.sort_unstable();
+      if actual_documents != expected_documents {
+        projection_errors.insert(
+          language.clone(),
+          ProjectionCatalogError::PartialCoverage {
+            expected: expected_documents.len() as u32,
+            actual: actual_documents.len() as u32,
+          },
+        );
+        continue;
+      }
+      let actual_files: BTreeSet<_> = projections
+        .iter()
+        .flat_map(|projection| projection.binding.coverage().iter().copied())
+        .collect();
+      if actual_files != expected_files {
+        projection_errors.insert(language.clone(), ProjectionCatalogError::FileCoverage);
+      }
+    }
+    Self {
+      documents,
+      projection_shards,
+      projection_errors,
+    }
+  }
 }
 
 impl SnapshotReader {
   fn open(store: &SnapshotStore, manifest: Manifest) -> Result<Self, StorageError> {
     validate_manifest(store, &manifest)?;
+    let query_catalog = Arc::new(SnapshotQueryCatalog::from_manifest(&manifest));
     Ok(Self {
       root: store.root.clone(),
       manifest: Arc::new(manifest),
+      query_catalog,
+      pack_files: Arc::new(Mutex::new(HashMap::new())),
+      projection_routes: Arc::new(Mutex::new(HashMap::new())),
     })
   }
 
@@ -654,6 +1043,15 @@ impl SnapshotReader {
   /// Returns the immutable manifest generation pinned by this reader.
   pub fn generation(&self) -> u64 {
     self.manifest.generation
+  }
+
+  pub(crate) fn uses_projection_native_documents(&self) -> bool {
+    self
+      .manifest
+      .files
+      .iter()
+      .flat_map(|file| &file.documents)
+      .any(|document| !document.canonical)
   }
 
   /// Returns immutable file and document catalog metadata in ordinal order.
@@ -680,34 +1078,27 @@ impl SnapshotReader {
       .collect()
   }
 
-  pub(crate) fn query_documents(&self, language: &LanguageKey) -> Vec<QueryDocumentMetadata> {
+  pub(crate) fn query_documents(&self, language: &LanguageKey) -> Arc<[QueryDocumentMetadata]> {
     self
-      .manifest
-      .files
-      .iter()
-      .flat_map(|file| {
-        file
-          .documents
-          .iter()
-          .filter(|document| &document.language == language)
-          .map(|document| QueryDocumentMetadata {
-            file: file.ordinal,
-            file_key: file.key,
-            content_hash: file.content_hash,
-            document: document.ordinal,
-            encoded_bytes: document.byte_len,
-          })
-      })
-      .collect()
+      .query_catalog
+      .documents
+      .get(language)
+      .cloned()
+      .unwrap_or_else(|| Arc::from(Vec::new()))
   }
 
-  pub(crate) fn projection_bytes(&self, language: &LanguageKey) -> u64 {
-    self
-      .manifest
-      .projections
-      .iter()
-      .find(|projection| projection.binding.language() == language)
-      .map_or(0, |projection| projection.block.byte_len)
+  pub(crate) fn query_document(
+    &self,
+    language: &LanguageKey,
+    coordinate: DocumentCoordinate,
+  ) -> Option<QueryDocumentMetadata> {
+    let documents = self.query_catalog.documents.get(language)?;
+    let index = documents
+      .binary_search_by_key(&(coordinate.file(), coordinate.document()), |metadata| {
+        (metadata.file, metadata.document)
+      })
+      .ok()?;
+    Some(documents[index].clone())
   }
 
   /// Returns the number of immutable pack files referenced by this snapshot.
@@ -744,19 +1135,68 @@ impl SnapshotReader {
       .get(document.get() as usize)
       .filter(|record| record.ordinal == document)
       .ok_or(StorageError::DocumentNotFound { file, document })?;
+    if !document_record.canonical {
+      return Err(StorageError::CanonicalDocumentUnavailable { file, document });
+    }
     let capacity = usize::try_from(document_record.byte_len)
       .map_err(|_| StorageError::InvalidManifest("document length exceeds address space"))?;
     let mut bytes = Vec::with_capacity(capacity);
-    for block in &document_record.blocks {
-      bytes.extend_from_slice(&pack::read_block(
-        &self.root.join("packs").join(&block.pack),
-        block,
-      )?);
+    let mut start = 0;
+    while start < document_record.blocks.len() {
+      let pack_name = &document_record.blocks[start].pack;
+      let end = document_record.blocks[start..]
+        .iter()
+        .position(|block| &block.pack != pack_name)
+        .map_or(document_record.blocks.len(), |offset| start + offset);
+      let run: Vec<_> = document_record.blocks[start..end].iter().collect();
+      for block in self.read_pack_blocks(pack_name, &run)? {
+        bytes.extend_from_slice(&block);
+      }
+      start = end;
     }
     if bytes.len() != capacity || checksum::digest(&bytes) != document_record.hash {
       return Err(StorageError::BlockCorrupt);
     }
     Ok(bytes)
+  }
+
+  pub(crate) fn read_document_source(
+    &self,
+    file: FileOrdinal,
+    document: DocumentOrdinal,
+  ) -> Result<Vec<u8>, StorageError> {
+    let file_record = self
+      .manifest
+      .files
+      .get(file.get() as usize)
+      .filter(|record| record.ordinal == file)
+      .ok_or(StorageError::FileNotFound(file))?;
+    let document_record = file_record
+      .documents
+      .get(document.get() as usize)
+      .filter(|record| record.ordinal == document)
+      .ok_or(StorageError::DocumentNotFound { file, document })?;
+    if document_record.source_bytes == 0 {
+      return Ok(Vec::new());
+    }
+    let source_index = document_record
+      .source_block
+      .ok_or(StorageError::InvalidManifest(
+        "document source block is missing",
+      ))?;
+    let source =
+      document_record
+        .blocks
+        .get(source_index as usize)
+        .ok_or(StorageError::InvalidManifest(
+          "document source block is missing",
+        ))?;
+    if source.decoded_len != u64::from(document_record.source_bytes) {
+      return Err(StorageError::InvalidManifest(
+        "document source block length does not match",
+      ));
+    }
+    self.read_pack_block(source)
   }
 
   /// Reads a complete projection for `language`, or explicitly signals that no block exists.
@@ -778,17 +1218,10 @@ impl SnapshotReader {
     };
     if records.next().is_some() {
       return Err(StorageError::InvalidManifest(
-        "duplicate language projection",
+        "language projection uses multiple shards",
       ));
     }
-    let bytes = pack::read_block(
-      &self.root.join("packs").join(&record.block.pack),
-      &record.block,
-    )?;
-    let projection = ProjectionIndex::decode(&bytes)?;
-    if projection.binding() != &record.binding {
-      return Err(ProjectionError::InvalidData("manifest and projection bindings differ").into());
-    }
+    let projection = self.read_projection_shard(record, true)?;
     let expected_coverage: Vec<_> = self
       .manifest
       .files
@@ -801,45 +1234,216 @@ impl SnapshotReader {
       })
       .map(|file| file.ordinal)
       .collect();
+    let expected_documents = expected_projection_documents(&self.manifest, language);
     projection.binding().validate_complete(
       self.manifest.snapshot,
       self.manifest.generation,
       language,
       &expected_coverage,
+      &expected_documents,
     )?;
     Ok(ProjectionAvailability::Available(Box::new(projection)))
   }
 
-  /// Reports canonical payload, projection payload, pack overhead, and manifest bytes.
+  pub(crate) fn projection_shards(
+    &self,
+    language: &LanguageKey,
+  ) -> Result<Arc<[ProjectionRecord]>, StorageError> {
+    let records = self
+      .query_catalog
+      .projection_shards
+      .get(language)
+      .cloned()
+      .unwrap_or_else(|| Arc::from(Vec::new()));
+    if records.is_empty() {
+      return Ok(records);
+    }
+    if let Some(error) = self.query_catalog.projection_errors.get(language) {
+      return Err(match *error {
+        ProjectionCatalogError::PartialCoverage { expected, actual } => {
+          ProjectionError::PartialCoverage { expected, actual }.into()
+        }
+        ProjectionCatalogError::FileCoverage => {
+          ProjectionError::InvalidData("file coverage differs from covered document files").into()
+        }
+      });
+    }
+    Ok(records)
+  }
+
+  pub(crate) fn read_projection_shard(
+    &self,
+    record: &ProjectionRecord,
+    include_text: bool,
+  ) -> Result<ProjectionIndex, StorageError> {
+    let (graph_bytes, text_bytes) =
+      if include_text && record.graph_block.pack == record.text_block.pack {
+        let mut blocks = self.read_pack_blocks(
+          &record.graph_block.pack,
+          &[&record.graph_block, &record.text_block],
+        )?;
+        let text = blocks.pop().expect("two projection blocks were read");
+        let graph = blocks.pop().expect("two projection blocks were read");
+        (graph, Some(text))
+      } else {
+        (
+          self.read_pack_block(&record.graph_block)?,
+          include_text
+            .then(|| self.read_pack_block(&record.text_block))
+            .transpose()?,
+        )
+      };
+    let mut projection = ProjectionIndex::decode(&graph_bytes)?;
+    if let Some(text_bytes) = text_bytes {
+      projection = projection.attach_text_encoding(&text_bytes, record.graph_block.hash)?;
+    }
+    projection
+      .rebind_to(&record.binding)
+      .map_err(StorageError::from)
+  }
+
+  pub(crate) fn read_projection_route(
+    &self,
+    language: &LanguageKey,
+  ) -> Result<Option<(Arc<ProjectionRouteIndex>, u64)>, StorageError> {
+    if let Some(route) = self
+      .projection_routes
+      .lock()
+      .map_err(|_| StorageError::InvalidManifest("projection route cache lock is poisoned"))?
+      .get(language)
+      .cloned()
+    {
+      return Ok(Some((route, 0)));
+    }
+    let mut records = self
+      .manifest
+      .projection_routes
+      .iter()
+      .filter(|record| &record.language == language);
+    let Some(record) = records.next() else {
+      return Ok(None);
+    };
+    if records.next().is_some() {
+      return Err(StorageError::InvalidManifest("duplicate projection route"));
+    }
+    let bytes = self.read_pack_block(&record.block)?;
+    let route = ProjectionRouteIndex::decode(&bytes)?;
+    if route.snapshot() != record.snapshot
+      || route.generation() != record.generation
+      || route.language() != &record.language
+      || route.coverage() != record.coverage
+      || route.shard_hashes() != record.shard_hashes
+    {
+      return Err(StorageError::InvalidManifest(
+        "projection route metadata mismatch",
+      ));
+    }
+    let route = Arc::new(route);
+    self
+      .projection_routes
+      .lock()
+      .map_err(|_| StorageError::InvalidManifest("projection route cache lock is poisoned"))?
+      .insert(language.clone(), Arc::clone(&route));
+    Ok(Some((route, record.block.byte_len)))
+  }
+
+  /// Reports source, optional canonical CST, projection, and metadata bytes.
   pub fn storage_bytes(&self) -> StorageByteAccounting {
     let mut seen_blocks = HashSet::new();
-    let canonical_payload_bytes = self
+    let source_payload_bytes: u64 = self
       .manifest
       .files
       .iter()
       .flat_map(|file| &file.documents)
-      .flat_map(|document| &document.blocks)
+      .filter_map(|document| {
+        document
+          .source_block
+          .and_then(|index| document.blocks.get(index as usize))
+      })
       .filter(|block| seen_blocks.insert(block.hash))
       .map(|block| block.byte_len)
       .sum();
-    let projection_payload_bytes = self
+    let canonical_cst_payload_bytes: u64 = self
+      .manifest
+      .files
+      .iter()
+      .flat_map(|file| &file.documents)
+      .filter(|document| document.canonical)
+      .flat_map(|document| {
+        document
+          .blocks
+          .iter()
+          .enumerate()
+          .filter(move |(index, _)| document.source_block != Some(*index as u32))
+          .map(|(_, block)| block)
+      })
+      .filter(|block| seen_blocks.insert(block.hash))
+      .map(|block| block.byte_len)
+      .sum();
+    let projection_payload_bytes: u64 = self
       .manifest
       .projections
       .iter()
-      .filter(|projection| seen_blocks.insert(projection.block.hash))
-      .map(|projection| projection.block.byte_len)
+      .flat_map(|projection| [&projection.graph_block, &projection.text_block])
+      .filter(|block| seen_blocks.insert(block.hash))
+      .map(|block| block.byte_len)
+      .sum();
+    let route_payload_bytes: u64 = self
+      .manifest
+      .projection_routes
+      .iter()
+      .filter(|route| seen_blocks.insert(route.block.hash))
+      .map(|route| route.block.byte_len)
       .sum();
     let pack_bytes: u64 = self.manifest.packs.iter().map(|pack| pack.byte_len).sum();
-    let payload_bytes = canonical_payload_bytes + projection_payload_bytes;
+    let projection_payload_bytes = projection_payload_bytes + route_payload_bytes;
+    let payload_bytes =
+      source_payload_bytes + canonical_cst_payload_bytes + projection_payload_bytes;
     let manifest_bytes =
       serde_json::to_vec(self.manifest.as_ref()).map_or(0, |bytes| bytes.len() as u64);
     StorageByteAccounting {
-      canonical_payload_bytes,
+      source_payload_bytes,
+      canonical_cst_payload_bytes,
       projection_payload_bytes,
       pack_overhead_bytes: pack_bytes.saturating_sub(payload_bytes),
       manifest_bytes,
       total_bytes: pack_bytes.saturating_add(manifest_bytes),
     }
+  }
+
+  fn read_pack_block(&self, block: &BlockLocation) -> Result<Vec<u8>, StorageError> {
+    let file = self.cached_pack_file(&block.pack)?;
+    let mut file = file
+      .lock()
+      .map_err(|_| StorageError::InvalidManifest("pack file lock is poisoned"))?;
+    pack::read_block_from(&mut file, block)
+  }
+
+  fn read_pack_blocks(
+    &self,
+    pack_name: &str,
+    blocks: &[&BlockLocation],
+  ) -> Result<Vec<Vec<u8>>, StorageError> {
+    let file = self.cached_pack_file(pack_name)?;
+    let mut file = file
+      .lock()
+      .map_err(|_| StorageError::InvalidManifest("pack file lock is poisoned"))?;
+    pack::read_blocks_from(&mut file, blocks)
+  }
+
+  fn cached_pack_file(&self, pack_name: &str) -> Result<Arc<Mutex<File>>, StorageError> {
+    let mut files = self
+      .pack_files
+      .lock()
+      .map_err(|_| StorageError::InvalidManifest("pack cache lock is poisoned"))?;
+    if let Some(file) = files.get(pack_name) {
+      return Ok(Arc::clone(file));
+    }
+    let file = File::open(self.root.join("packs").join(pack_name))
+      .map_err(|error| StorageError::io("open pack", error))?;
+    let file = Arc::new(Mutex::new(file));
+    files.insert(pack_name.to_owned(), Arc::clone(&file));
+    Ok(file)
   }
 }
 
@@ -855,13 +1459,23 @@ struct PendingFile {
 #[derive(Debug)]
 struct PendingProjection {
   binding: crate::ProjectionBinding,
+  graph_block: BlockLocation,
+  text_block: BlockLocation,
+}
+
+#[derive(Debug)]
+struct PendingProjectionRoute {
+  language: LanguageKey,
+  coverage: Vec<FileOrdinal>,
+  shard_hashes: Vec<[u8; 32]>,
   block: BlockLocation,
 }
 
 /// Byte accounting for all immutable data referenced by one snapshot manifest.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StorageByteAccounting {
-  canonical_payload_bytes: u64,
+  source_payload_bytes: u64,
+  canonical_cst_payload_bytes: u64,
   projection_payload_bytes: u64,
   pack_overhead_bytes: u64,
   manifest_bytes: u64,
@@ -869,9 +1483,19 @@ pub struct StorageByteAccounting {
 }
 
 impl StorageByteAccounting {
-  /// Returns independently addressed canonical document payload bytes.
+  /// Returns compressed exact source payload bytes.
+  pub const fn source_payload_bytes(self) -> u64 {
+    self.source_payload_bytes
+  }
+
+  /// Returns optional duplicate canonical CST payload bytes, excluding source.
+  pub const fn canonical_cst_payload_bytes(self) -> u64 {
+    self.canonical_cst_payload_bytes
+  }
+
+  /// Returns source plus optional canonical CST bytes for compatibility.
   pub const fn canonical_payload_bytes(self) -> u64 {
-    self.canonical_payload_bytes
+    self.source_payload_bytes + self.canonical_cst_payload_bytes
   }
 
   /// Returns independently addressed rebuildable projection payload bytes.
@@ -954,6 +1578,7 @@ fn validate_manifest(store: &SnapshotStore, manifest: &Manifest) -> Result<(), S
       pack_record,
     )?;
   }
+  let mut projection_native_documents = Vec::new();
   for (file_ordinal, file) in manifest.files.iter().enumerate() {
     if file.ordinal.get() as usize != file_ordinal {
       return Err(StorageError::InvalidManifest("non-dense file ordinals"));
@@ -972,6 +1597,9 @@ fn validate_manifest(store: &SnapshotStore, manifest: &Manifest) -> Result<(), S
       }
       let mut total_len = 0u64;
       for block in &document.blocks {
+        if !pack::is_supported_codec(block.codec) {
+          return Err(StorageError::InvalidManifest("unknown block codec"));
+        }
         let pack = packs
           .get(block.pack.as_str())
           .ok_or(StorageError::InvalidManifest(
@@ -985,40 +1613,218 @@ fn validate_manifest(store: &SnapshotStore, manifest: &Manifest) -> Result<(), S
           return Err(StorageError::InvalidManifest("block range exceeds pack"));
         }
         total_len = total_len
-          .checked_add(block.byte_len)
+          .checked_add(block.decoded_len)
           .ok_or(StorageError::InvalidManifest("document length overflow"))?;
       }
-      if total_len != document.byte_len {
+      if document.canonical && total_len != document.byte_len {
         return Err(StorageError::InvalidManifest(
           "document blocks do not cover its declared length",
         ));
       }
+      if !document.canonical {
+        if document.byte_len != 0 || document.hash != [0; 32] {
+          return Err(StorageError::InvalidManifest(
+            "projection-native document declares canonical data",
+          ));
+        }
+        projection_native_documents.push((
+          document.language.clone(),
+          DocumentCoordinate::new(file.ordinal, document.ordinal),
+        ));
+      }
+      match (document.source_bytes, document.source_block) {
+        (0, None) => {}
+        (0, Some(_)) => {
+          return Err(StorageError::InvalidManifest(
+            "empty document declares a source block",
+          ));
+        }
+        (_, None) => {
+          return Err(StorageError::InvalidManifest(
+            "document source block is missing",
+          ));
+        }
+        (source_bytes, Some(index)) => {
+          if document
+            .blocks
+            .get(index as usize)
+            .is_none_or(|block| block.decoded_len != u64::from(source_bytes))
+          {
+            return Err(StorageError::InvalidManifest(
+              "document source block is missing or has the wrong length",
+            ));
+          }
+        }
+      }
     }
   }
-  let mut projection_languages = HashSet::new();
+  let mut projection_coverage: HashMap<&LanguageKey, BTreeSet<FileOrdinal>> = HashMap::new();
+  let mut projection_document_coverage: HashMap<&LanguageKey, BTreeSet<DocumentCoordinate>> =
+    HashMap::new();
   for projection in &manifest.projections {
-    if !projection_languages.insert(projection.binding.language()) {
+    if !pack::is_supported_codec(projection.graph_block.codec)
+      || !pack::is_supported_codec(projection.text_block.codec)
+    {
+      return Err(StorageError::InvalidManifest("unknown block codec"));
+    }
+    projection.binding.validate_identity(
+      manifest.snapshot,
+      manifest.generation,
+      projection.binding.language(),
+    )?;
+    let coverage = projection_coverage
+      .entry(projection.binding.language())
+      .or_default();
+    for &file in projection.binding.coverage() {
+      let indexed_file = manifest
+        .files
+        .get(file.get() as usize)
+        .filter(|indexed_file| indexed_file.ordinal == file)
+        .ok_or(StorageError::InvalidManifest(
+          "projection source hash references a missing file",
+        ))?;
+      if projection.binding.source_hash(file) != Some(indexed_file.content_hash) {
+        return Err(StorageError::InvalidManifest(
+          "projection source hash differs from indexed file",
+        ));
+      }
+      coverage.insert(file);
+    }
+    let document_coverage = projection_document_coverage
+      .entry(projection.binding.language())
+      .or_default();
+    for &coordinate in projection.binding.document_coverage() {
+      let file = manifest
+        .files
+        .get(coordinate.file().get() as usize)
+        .filter(|file| file.ordinal == coordinate.file())
+        .ok_or(StorageError::InvalidManifest(
+          "projection document references a missing file",
+        ))?;
+      let document = file
+        .documents
+        .get(coordinate.document().get() as usize)
+        .filter(|document| document.ordinal == coordinate.document())
+        .ok_or(StorageError::InvalidManifest(
+          "projection document is out of range",
+        ))?;
+      if &document.language != projection.binding.language() {
+        return Err(StorageError::InvalidManifest(
+          "projection document language differs from its shard",
+        ));
+      }
+      if !document_coverage.insert(coordinate) {
+        return Err(StorageError::InvalidManifest(
+          "overlapping language projection shard documents",
+        ));
+      }
+    }
+    for block in [&projection.graph_block, &projection.text_block] {
+      let pack = packs
+        .get(block.pack.as_str())
+        .ok_or(StorageError::InvalidManifest(
+          "projection references missing pack",
+        ))?;
+      let end = block
+        .offset
+        .checked_add(block.byte_len)
+        .ok_or(StorageError::InvalidManifest("projection range overflow"))?;
+      if end > pack.byte_len {
+        return Err(StorageError::InvalidManifest(
+          "projection range exceeds pack",
+        ));
+      }
+    }
+  }
+  for (language, coordinate) in projection_native_documents {
+    if !projection_document_coverage
+      .get(&language)
+      .is_some_and(|coverage| coverage.contains(&coordinate))
+    {
       return Err(StorageError::InvalidManifest(
-        "duplicate language projection",
+        "projection-native document is not covered by a graph projection",
+      ));
+    }
+  }
+  let mut route_languages = HashSet::new();
+  for route in &manifest.projection_routes {
+    if !pack::is_supported_codec(route.block.codec) {
+      return Err(StorageError::InvalidManifest("unknown block codec"));
+    }
+    if route.snapshot != manifest.snapshot || route.generation != manifest.generation {
+      return Err(StorageError::InvalidManifest(
+        "projection route identity mismatch",
+      ));
+    }
+    if !route_languages.insert(&route.language) {
+      return Err(StorageError::InvalidManifest("duplicate projection route"));
+    }
+    let projected_coverage =
+      projection_coverage
+        .get(&route.language)
+        .ok_or(StorageError::InvalidManifest(
+          "route has no projection shards",
+        ))?;
+    if route.coverage.iter().copied().collect::<BTreeSet<_>>() != *projected_coverage {
+      return Err(StorageError::InvalidManifest(
+        "route coverage differs from shards",
+      ));
+    }
+    let projected_shard_hashes: Vec<_> = manifest
+      .projections
+      .iter()
+      .filter(|projection| projection.binding.language() == &route.language)
+      .map(|projection| projection.graph_block.hash)
+      .collect();
+    if route.shard_hashes != projected_shard_hashes {
+      return Err(StorageError::InvalidManifest(
+        "projection route shard order differs from stored projections",
       ));
     }
     let pack = packs
-      .get(projection.block.pack.as_str())
+      .get(route.block.pack.as_str())
       .ok_or(StorageError::InvalidManifest(
-        "projection references missing pack",
+        "route references missing pack",
       ))?;
-    let end = projection
+    let end = route
       .block
       .offset
-      .checked_add(projection.block.byte_len)
-      .ok_or(StorageError::InvalidManifest("projection range overflow"))?;
+      .checked_add(route.block.byte_len)
+      .ok_or(StorageError::InvalidManifest("route range overflow"))?;
     if end > pack.byte_len {
-      return Err(StorageError::InvalidManifest(
-        "projection range exceeds pack",
-      ));
+      return Err(StorageError::InvalidManifest("route range exceeds pack"));
     }
   }
   Ok(())
+}
+
+fn expected_projection_documents(
+  manifest: &Manifest,
+  language: &LanguageKey,
+) -> Vec<DocumentCoordinate> {
+  manifest
+    .files
+    .iter()
+    .flat_map(|file| {
+      file
+        .documents
+        .iter()
+        .filter(|document| &document.language == language)
+        .map(|document| DocumentCoordinate::new(file.ordinal, document.ordinal))
+    })
+    .collect()
+}
+
+fn sorted_intersects<T: Ord>(left: &[T], right: &[T]) -> bool {
+  let (mut left_index, mut right_index) = (0, 0);
+  while left_index < left.len() && right_index < right.len() {
+    match left[left_index].cmp(&right[right_index]) {
+      std::cmp::Ordering::Less => left_index += 1,
+      std::cmp::Ordering::Greater => right_index += 1,
+      std::cmp::Ordering::Equal => return true,
+    }
+  }
+  false
 }
 
 fn serialize(value: &impl Serialize) -> Result<Vec<u8>, StorageError> {

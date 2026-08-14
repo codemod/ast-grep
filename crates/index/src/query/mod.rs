@@ -12,6 +12,6 @@ pub use executor::SearchExecutor;
 pub use explain::SearchReport;
 pub use ir::{
   CandidatePlan, CandidatePosition, CandidateRange, DocumentCandidates, FileCandidates,
-  NodeCandidates, RelationTraversal,
+  NodeCandidates, RelationTraversal, TextJoin,
 };
 pub use scope::{FileScope, FileSet};

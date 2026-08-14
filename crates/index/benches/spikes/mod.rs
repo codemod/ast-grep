@@ -91,33 +91,43 @@ impl SpikeEngine for GraphTextEngine {
     if case.required_text.is_none() && case.required_kind.is_none() {
       return oracle_scan(&self.files, case, max_matches);
     }
-    let selected_files = case
+    let selected_positions = case
       .required_text
-      .map(|text| self.text.candidate_files(text.as_bytes()));
+      .map(|text| self.text.candidate_positions(text.as_bytes()));
     let required_kind = case
       .required_kind
       .map(|kind| case.language.kind_to_id(kind));
     let mut candidates = BTreeMap::<u32, BTreeSet<u32>>::new();
     for graph in self.graphs.iter().filter(|graph| {
       graph.language == case.language
-        && selected_files
+        && selected_positions
           .as_ref()
-          .is_none_or(|files| files.binary_search(&graph.ordinal).is_ok())
+          .is_none_or(|files| files.contains_key(&graph.ordinal))
     }) {
       let file = &self.files[graph.ordinal as usize];
       let selected = if case.name == "find_import_usage" {
         import_usage_candidates(graph, file.source.as_bytes())
       } else {
-        let positions = case
-          .required_text
-          .map(|text| {
-            file
-              .source
-              .match_indices(text)
-              .map(|(position, _)| position as u32)
-              .collect::<Vec<_>>()
-          })
-          .unwrap_or_default();
+        let fallback_positions;
+        let positions = if case.required_text.is_some_and(|text| text.len() >= 3) {
+          selected_positions
+            .as_ref()
+            .and_then(|files| files.get(&graph.ordinal))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        } else {
+          fallback_positions = case
+            .required_text
+            .map(|text| {
+              file
+                .source
+                .match_indices(text)
+                .map(|(position, _)| position as u32)
+                .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+          &fallback_positions
+        };
         graph
           .nodes
           .iter()
@@ -126,7 +136,7 @@ impl SpikeEngine for GraphTextEngine {
           .filter(|(_, node)| {
             case
               .required_text
-              .is_none_or(|text| contains_occurrence(node, &positions, text.len() as u32))
+              .is_none_or(|text| contains_occurrence(node, positions, text.len() as u32))
           })
           .map(|(ordinal, _)| ordinal as u32)
           .collect()
@@ -195,7 +205,13 @@ fn encoded_graph_bytes(nodes: &[NodeSummary]) -> u64 {
 struct TextPostings {
   bytes: HashMap<[u8; 1], Vec<u32>>,
   pairs: HashMap<[u8; 2], Vec<u32>>,
-  trigrams: HashMap<[u8; 3], Vec<u32>>,
+  trigrams: HashMap<[u8; 3], Vec<TextOccurrence>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct TextOccurrence {
+  file: u32,
+  offset: u32,
 }
 
 impl TextPostings {
@@ -208,53 +224,88 @@ impl TextPostings {
       file,
       &mut self.pairs,
     );
-    add_unique_postings(
-      source
-        .windows(3)
-        .map(|window| window.try_into().expect("trigram window")),
-      file,
-      &mut self.trigrams,
-    );
+    for (offset, window) in source.windows(3).enumerate() {
+      let trigram = window.try_into().expect("trigram window");
+      self
+        .trigrams
+        .entry(trigram)
+        .or_default()
+        .push(TextOccurrence {
+          file,
+          offset: offset as u32,
+        });
+    }
   }
 
-  fn candidate_files(&self, text: &[u8]) -> Vec<u32> {
+  fn candidate_positions(&self, text: &[u8]) -> BTreeMap<u32, Vec<u32>> {
     match text.len() {
-      0 => Vec::new(),
-      1 => self.bytes.get(&[text[0]]).cloned().unwrap_or_default(),
+      0 => BTreeMap::new(),
+      1 => file_posting_positions(self.bytes.get(&[text[0]])),
       2 => {
         let pair: [u8; 2] = text.try_into().expect("two-byte text");
-        self.pairs.get(&pair).cloned().unwrap_or_default()
+        file_posting_positions(self.pairs.get(&pair))
       }
       _ => {
         let mut postings = text
           .windows(3)
-          .filter_map(|window| {
+          .enumerate()
+          .filter_map(|(offset, window)| {
             let trigram: [u8; 3] = window.try_into().expect("trigram text");
-            self.trigrams.get(&trigram)
+            self
+              .trigrams
+              .get(&trigram)
+              .map(|posting| (offset as u32, posting))
           })
           .collect::<Vec<_>>();
         if postings.len() != text.len() - 2 {
-          return Vec::new();
+          return BTreeMap::new();
         }
-        postings.sort_by_key(|posting| posting.len());
-        postings.first().map_or_else(Vec::new, |first| {
-          first
-            .iter()
-            .copied()
-            .filter(|file| {
-              postings[1..]
-                .iter()
-                .all(|posting| posting.binary_search(file).is_ok())
-            })
-            .collect()
-        })
+        postings.sort_by_key(|(_, posting)| posting.len());
+        let (primary_offset, primary) = postings[0];
+        let secondary = postings
+          .iter()
+          .skip(1)
+          .find(|(offset, _)| *offset != primary_offset);
+        let mut candidates = BTreeMap::<u32, Vec<u32>>::new();
+        for occurrence in primary {
+          let Some(start) = occurrence.offset.checked_sub(primary_offset) else {
+            continue;
+          };
+          if let Some((secondary_offset, secondary)) = secondary {
+            let Some(offset) = start.checked_add(*secondary_offset) else {
+              continue;
+            };
+            if secondary
+              .binary_search(&TextOccurrence {
+                file: occurrence.file,
+                offset,
+              })
+              .is_err()
+            {
+              continue;
+            }
+          }
+          candidates.entry(occurrence.file).or_default().push(start);
+        }
+        candidates
       }
     }
   }
 
   fn encoded_bytes(&self) -> u64 {
-    posting_bytes(&self.bytes) + posting_bytes(&self.pairs) + posting_bytes(&self.trigrams)
+    posting_bytes(&self.bytes)
+      + posting_bytes(&self.pairs)
+      + positional_posting_bytes(&self.trigrams)
   }
+}
+
+fn file_posting_positions(posting: Option<&Vec<u32>>) -> BTreeMap<u32, Vec<u32>> {
+  posting
+    .into_iter()
+    .flatten()
+    .copied()
+    .map(|file| (file, Vec::new()))
+    .collect()
 }
 
 fn add_unique_postings<const N: usize>(
@@ -283,6 +334,31 @@ fn posting_bytes<const N: usize>(postings: &HashMap<[u8; N], Vec<u32>>) -> u64 {
         })
         .sum::<u64>();
       N as u64 + 4 + deltas
+    })
+    .sum()
+}
+
+fn positional_posting_bytes(postings: &HashMap<[u8; 3], Vec<TextOccurrence>>) -> u64 {
+  postings
+    .values()
+    .map(|occurrences| {
+      let mut previous_file = 0u32;
+      let mut encoded = 3 + 4;
+      let mut runs = occurrences.as_slice();
+      while let Some(first) = runs.first() {
+        let run_len = runs.partition_point(|occurrence| occurrence.file == first.file);
+        let (run, remaining) = runs.split_at(run_len);
+        encoded += varint_bytes(first.file - previous_file);
+        encoded += varint_bytes(run_len as u32);
+        let mut previous_offset = 0u32;
+        for occurrence in run {
+          encoded += varint_bytes(occurrence.offset - previous_offset);
+          previous_offset = occurrence.offset;
+        }
+        previous_file = first.file;
+        runs = remaining;
+      }
+      encoded
     })
     .sum()
 }

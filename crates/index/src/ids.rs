@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 
 macro_rules! numeric_identity {
   ($(#[$meta:meta])* $name:ident, $inner:ty) => {
@@ -75,12 +76,12 @@ numeric_identity!(
 /// Stable name of the language used to parse and query a document.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
-pub struct LanguageKey(String);
+pub struct LanguageKey(Arc<str>);
 
 impl LanguageKey {
   /// Creates a language key from an adapter-defined stable name.
-  pub fn new(value: impl Into<String>) -> Self {
-    Self(value.into())
+  pub fn new(value: impl AsRef<str>) -> Self {
+    Self(Arc::from(value.as_ref()))
   }
 
   /// Returns the stable language name.

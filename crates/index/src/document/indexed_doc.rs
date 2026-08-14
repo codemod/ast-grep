@@ -6,6 +6,7 @@ use ast_grep_core::Position;
 use ast_grep_core::language::Language;
 use ast_grep_core::source::{Doc, Edit, SgNode};
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ pub const IMMUTABLE_EDIT_ERROR: &str = "indexed documents are immutable; rebuild
 /// The format itself supplies and verifies a separate layout fingerprint.
 /// Callers must change the grammar, injection, or parser-options fingerprints
 /// whenever the corresponding configuration changes.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ParseIdentity {
   pub(crate) language_key: LanguageKey,
   pub(crate) grammar_fingerprint: [u8; 32],
@@ -34,7 +35,7 @@ impl ParseIdentity {
     parser_options_fingerprint: [u8; 32],
   ) -> Self {
     Self {
-      language_key: LanguageKey::new(language_key),
+      language_key: LanguageKey::new(language_key.into()),
       grammar_fingerprint,
       injection_fingerprint,
       parser_options_fingerprint,
@@ -94,6 +95,14 @@ impl<L: LanguageExt> IndexedDoc<L> {
   ) -> Result<Self, DocumentFormatError> {
     format::decode(bytes, lang, expected_identity)
   }
+
+  pub(crate) fn open_trusted(
+    bytes: &[u8],
+    lang: L,
+    expected_identity: &ParseIdentity,
+  ) -> Result<Self, DocumentFormatError> {
+    format::decode_trusted(bytes, lang, expected_identity)
+  }
 }
 
 impl<L: Language> IndexedDoc<L> {
@@ -141,12 +150,6 @@ impl<L: Language> IndexedDoc<L> {
   /// Returns a persistent node directly by its document-local preorder ordinal.
   pub fn node_by_ordinal(&self, ordinal: NodeOrdinal) -> Option<IndexedNode<'_>> {
     ((ordinal.get() as usize) < self.arena.nodes.len()).then(|| self.arena.node(ordinal.get()))
-  }
-
-  pub(crate) fn ordinal_for_node_id(&self, node_id: usize) -> Option<NodeOrdinal> {
-    let arena_identity = (Arc::as_ptr(&self.arena) as usize).rotate_left(17);
-    let ordinal = node_id ^ arena_identity;
-    (ordinal < self.arena.nodes.len()).then(|| NodeOrdinal::new(ordinal as u32))
   }
 }
 
@@ -231,21 +234,11 @@ impl<'r> SgNode<'r> for IndexedNode<'r> {
   }
 
   fn start_pos(&self) -> Position {
-    let node = self.packed();
-    Position::new(
-      node.start_row as usize,
-      node.start_column as usize,
-      node.start_byte as usize,
-    )
+    position(self.arena, self.packed().start_byte)
   }
 
   fn end_pos(&self) -> Position {
-    let node = self.packed();
-    Position::new(
-      node.end_row as usize,
-      node.end_column as usize,
-      node.end_byte as usize,
-    )
+    position(self.arena, self.packed().end_byte)
   }
 
   fn dfs(&self) -> impl Iterator<Item = Self> {
@@ -315,10 +308,10 @@ impl<'r> SgNode<'r> for IndexedNode<'r> {
     let field = field_id.and_then(|field_id| {
       self
         .arena
-        .fields
-        .iter()
-        .position(|field| field.runtime_id == field_id)
-        .map(|ordinal| ordinal as u32)
+        .fields_by_runtime_id
+        .binary_search_by_key(&field_id, |(runtime_id, _)| *runtime_id)
+        .ok()
+        .map(|index| self.arena.fields_by_runtime_id[index].1)
     });
     self
       .children()
@@ -328,6 +321,16 @@ impl<'r> SgNode<'r> for IndexedNode<'r> {
   fn child_by_field_id(&self, field_id: u16) -> Option<Self> {
     self.field_children(Some(field_id)).next()
   }
+}
+
+fn position(arena: &Arena, byte: u32) -> Position {
+  let row = arena
+    .newline_offsets
+    .partition_point(|&newline| newline < byte);
+  let line_start = row
+    .checked_sub(1)
+    .map_or(0, |previous| arena.newline_offsets[previous] + 1);
+  Position::new(row, (byte - line_start) as usize, byte as usize)
 }
 
 struct ChildIter<'r> {

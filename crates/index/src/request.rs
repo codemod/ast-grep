@@ -78,6 +78,8 @@ pub enum ProjectionKind {
   TextTrigram,
   /// Conservative pattern-atom postings.
   PatternAtom,
+  /// Same-text token join across structural contexts.
+  TextJoin,
   /// Structural interval or sibling data.
   Structure,
 }

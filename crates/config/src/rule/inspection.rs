@@ -17,14 +17,19 @@ pub enum RuleInspection {
     kind_id: Option<u16>,
     /// A literal that every exact match contains, when one is known.
     fixed_string: Option<String>,
+    /// A pattern made of one captured metavariable, when applicable.
+    capture: Option<String>,
   },
   /// An exact tree-sitter kind identifier.
   Kind {
     /// The language-local tree-sitter kind identifier.
     kind_id: u16,
   },
-  /// A regex whose private compiled representation has no exposed sound atom.
-  Regex,
+  /// A regex source that a conservative planner can inspect for required text.
+  Regex {
+    /// The exact regex source accepted by the verifier.
+    source: String,
+  },
   /// A sibling-position predicate.
   NthChild(NthChildInspection),
   /// An exact source-position predicate.
@@ -43,6 +48,12 @@ pub enum RuleInspection {
   Any(Vec<RuleInspection>),
   /// A negative rule. Candidate planners must not narrow from this variant.
   Not(Box<RuleInspection>),
+  /// A global utility rule evaluated with a private metavariable environment.
+  ///
+  /// Candidate planners may inspect the wrapped rule for conservative hints,
+  /// but must not replay it as an exact predicate or export its captures and
+  /// relation labels.
+  GlobalUtility(Box<RuleInspection>),
   /// An opaque or programmatic matcher that must widen to the universe.
   Unknown,
 }
@@ -135,11 +146,14 @@ pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
     Rule::Pattern(pattern) => RuleInspection::Pattern {
       kind_id: one_potential_kind(pattern),
       fixed_string: required_pattern_text(pattern),
+      capture: single_capture(pattern),
     },
     Rule::Kind(kind) => one_potential_kind(kind)
       .map(|kind_id| RuleInspection::Kind { kind_id })
       .unwrap_or(RuleInspection::Unknown),
-    Rule::Regex(_) => RuleInspection::Regex,
+    Rule::Regex(regex) => RuleInspection::Regex {
+      source: regex.source().to_owned(),
+    },
     Rule::NthChild(nth_child) => RuleInspection::NthChild(nth_child.inspection()),
     Rule::Range(range) => RuleInspection::Range(range.inspection()),
     Rule::Inside(inside) => RuleInspection::Inside(inside.inspection()),
@@ -151,6 +165,16 @@ pub(crate) fn inspect_rule(rule: &Rule) -> RuleInspection {
     Rule::Not(not) => RuleInspection::Not(Box::new(inspect_rule(not.inner()))),
     Rule::Matches(referent) => referent.inspection(),
   }
+}
+
+fn single_capture(pattern: &Pattern) -> Option<String> {
+  let PatternNode::MetaVar {
+    meta_var: ast_grep_core::meta_var::MetaVariable::Capture(name, _),
+  } = &pattern.node
+  else {
+    return None;
+  };
+  Some(name.clone())
 }
 
 fn normalize_all(rules: Vec<RuleInspection>) -> RuleInspection {

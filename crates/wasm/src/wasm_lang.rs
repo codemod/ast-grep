@@ -226,12 +226,11 @@ impl fmt::Display for SgWasmError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       SgWasmError::ParserError(err) => write!(f, "Parser error: {}", err.message()),
-      SgWasmError::LanguageError(err) => write!(f, "Language error: {:?}", err),
+      SgWasmError::LanguageError(err) => write!(f, "Language error: {err:?}"),
       SgWasmError::LanguageNotLoaded(name) => {
         write!(
           f,
-          "Language `{}` is not loaded. Call registerDynamicLanguage first.",
-          name
+          "Language `{name}` is not loaded. Call registerDynamicLanguage first."
         )
       }
       SgWasmError::FailedToParse => write!(f, "Failed to parse"),

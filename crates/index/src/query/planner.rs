@@ -20,18 +20,21 @@ pub(crate) fn plan_projection(
     })
     .collect::<Result<Vec<_>, ProjectionError>>()?;
   evaluated.sort_by_key(|(_, posting)| posting.len());
-  let mut posting = projection.all_nodes();
-  for (_, next) in &evaluated {
+  let mut postings = evaluated.iter().map(|(_, posting)| posting);
+  let mut posting = postings
+    .next()
+    .cloned()
+    .unwrap_or_else(|| projection.all_nodes());
+  for next in postings {
     posting = posting.intersection(next)?;
     if posting.is_empty() {
       break;
     }
   }
-  let posting = projection.node_posting(
-    posting
-      .iter()
-      .filter(|coordinate| scope.contains(snapshot, coordinate.file()).unwrap_or(false)),
-  )?;
+  scope
+    .validate(snapshot)
+    .map_err(|_| ProjectionError::DomainMismatch)?;
+  let posting = projection.filter_nodes_by_scope(posting, scope)?;
   let files: BTreeSet<_> = posting.iter().map(|coordinate| coordinate.file()).collect();
   let steps = evaluated
     .into_iter()
@@ -64,13 +67,17 @@ fn top_level_parts(candidates: &NodeCandidates) -> Vec<&NodeCandidates> {
 fn projection_kind(candidates: &NodeCandidates) -> ProjectionKind {
   match candidates {
     NodeCandidates::Kind(_) => ProjectionKind::Kind,
+    NodeCandidates::RequiredText(_) | NodeCandidates::RequiredSyntaxText(_) => {
+      ProjectionKind::TextTrigram
+    }
     NodeCandidates::FromDocuments(documents) if has_required_text(documents) => {
       ProjectionKind::TextTrigram
     }
     NodeCandidates::Inside { .. }
     | NodeCandidates::Has { .. }
     | NodeCandidates::Precedes { .. }
-    | NodeCandidates::Follows { .. } => ProjectionKind::Structure,
+    | NodeCandidates::Follows { .. }
+    | NodeCandidates::ExcludeExact(_) => ProjectionKind::Structure,
     NodeCandidates::Intersect(parts) | NodeCandidates::Union(parts)
       if parts.iter().any(is_structural) =>
     {
@@ -87,6 +94,7 @@ fn is_structural(candidate: &NodeCandidates) -> bool {
       | NodeCandidates::Has { .. }
       | NodeCandidates::Precedes { .. }
       | NodeCandidates::Follows { .. }
+      | NodeCandidates::ExcludeExact(_)
   )
 }
 

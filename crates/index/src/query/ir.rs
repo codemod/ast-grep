@@ -53,6 +53,10 @@ pub enum NodeCandidates {
   FromDocuments(Box<DocumentCandidates>),
   /// Nodes having one exact language-local kind identifier.
   Kind(u16),
+  /// Nodes whose exact source range contains one proven-required literal.
+  RequiredText(String),
+  /// Nodes containing one exact syntax terminal required by a pattern.
+  RequiredSyntaxText(String),
   /// Nodes having an exact source range.
   Range(CandidateRange),
   /// Nodes satisfying a sibling-position expression.
@@ -106,6 +110,8 @@ pub enum NodeCandidates {
   Intersect(Vec<NodeCandidates>),
   /// Union of conservative node supersets.
   Union(Vec<NodeCandidates>),
+  /// Complement of a predicate proven exact by the compiler.
+  ExcludeExact(Box<NodeCandidates>),
 }
 
 /// Safe relation traversal used during candidate expansion.
@@ -115,6 +121,8 @@ pub enum RelationTraversal {
   Neighbor,
   /// Traverse the full structural direction and leave exact stopping to verification.
   Unbounded,
+  /// Traverse until an exact kind barrier is reached, including the barrier.
+  UntilKind(u16),
 }
 
 /// Exact zero-based source position used by a range candidate.
@@ -141,6 +149,17 @@ pub struct CandidatePlan<'rule> {
   pub(crate) candidates: NodeCandidates,
   pub(crate) verifier: &'rule RuleCore,
   pub(crate) verifier_has_constraints: bool,
+  pub(crate) text_joins: Vec<TextJoin>,
+  pub(crate) exact_candidates: Option<NodeCandidates>,
+}
+
+/// A conservative same-text join between two exact node-kind domains.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextJoin {
+  /// Kind of root candidates returned by the join.
+  pub root_kind: u16,
+  /// Kind containing another capture of the same metavariable.
+  pub related_kind: u16,
 }
 
 impl CandidatePlan<'_> {
@@ -162,5 +181,69 @@ impl CandidatePlan<'_> {
   /// Returns whether metavariable constraints remain on the exact verifier.
   pub const fn verifier_has_constraints(&self) -> bool {
     self.verifier_has_constraints
+  }
+
+  /// Returns same-text joins proven by repeated metavariable captures.
+  pub fn text_joins(&self) -> &[TextJoin] {
+    &self.text_joins
+  }
+
+  /// Returns whether the projection expression fully proves exact matches.
+  pub const fn exact_candidates(&self) -> Option<&NodeCandidates> {
+    self.exact_candidates.as_ref()
+  }
+
+  pub(crate) fn requires_text_projection(&self) -> bool {
+    !self.text_joins.is_empty()
+      || self.candidates.requires_text_projection()
+      || self
+        .exact_candidates
+        .as_ref()
+        .is_some_and(NodeCandidates::requires_text_projection)
+  }
+}
+
+impl FileCandidates {
+  fn requires_text_projection(&self) -> bool {
+    match self {
+      Self::RequiredText(_) => true,
+      Self::Intersect(parts) | Self::Union(parts) => {
+        parts.iter().any(Self::requires_text_projection)
+      }
+      Self::All | Self::None | Self::Unknown => false,
+    }
+  }
+}
+
+impl DocumentCandidates {
+  fn requires_text_projection(&self) -> bool {
+    match self {
+      Self::FromFiles(files) => files.requires_text_projection(),
+      Self::Intersect(parts) | Self::Union(parts) => {
+        parts.iter().any(Self::requires_text_projection)
+      }
+      Self::All | Self::None | Self::Unknown => false,
+    }
+  }
+}
+
+impl NodeCandidates {
+  fn requires_text_projection(&self) -> bool {
+    match self {
+      Self::RequiredText(_) | Self::RequiredSyntaxText(_) => true,
+      Self::FromDocuments(documents) => documents.requires_text_projection(),
+      Self::NthChild { of_rule, .. } => of_rule
+        .as_deref()
+        .is_some_and(Self::requires_text_projection),
+      Self::Inside { outer, .. } => outer.requires_text_projection(),
+      Self::Has { inner, .. } => inner.requires_text_projection(),
+      Self::Precedes { later, .. } => later.requires_text_projection(),
+      Self::Follows { former, .. } => former.requires_text_projection(),
+      Self::Intersect(parts) | Self::Union(parts) => {
+        parts.iter().any(Self::requires_text_projection)
+      }
+      Self::ExcludeExact(inner) => inner.requires_text_projection(),
+      Self::All | Self::None | Self::Unknown | Self::Kind(_) | Self::Range(_) => false,
+    }
   }
 }

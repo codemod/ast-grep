@@ -78,7 +78,7 @@ impl<W: Write> Printer for CloudPrinter<W> {
         .runs(vec![run])
         .build();
       let json = serde_json::to_string_pretty(&sarif_log)?;
-      writeln!(self.writer, "{}", json)?;
+      writeln!(self.writer, "{json}")?;
     }
     Ok(())
   }

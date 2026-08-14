@@ -38,12 +38,8 @@ pub(crate) struct PackedNode {
   pub(crate) child_count: u32,
   pub(crate) kind: u32,
   pub(crate) field: u32,
-  pub(crate) start_byte: u64,
-  pub(crate) end_byte: u64,
-  pub(crate) start_row: u32,
-  pub(crate) start_column: u32,
-  pub(crate) end_row: u32,
-  pub(crate) end_column: u32,
+  pub(crate) start_byte: u32,
+  pub(crate) end_byte: u32,
   pub(crate) flags: u8,
 }
 
@@ -52,6 +48,8 @@ pub(crate) struct Arena {
   pub(crate) nodes: Vec<PackedNode>,
   pub(crate) kinds: Vec<KindEntry>,
   pub(crate) fields: Vec<FieldEntry>,
+  pub(crate) fields_by_runtime_id: Vec<(u16, u32)>,
+  pub(crate) newline_offsets: Vec<u32>,
 }
 
 impl Arena {

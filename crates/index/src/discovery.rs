@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-const MAX_FILE_SIZE: usize = 3_000_000;
-const MAX_LINE_COUNT: usize = 200_000;
+/// The first byte offset that does not fit in the index's unsigned 22-bit domain.
+pub const MAX_INDEXED_FILE_BYTES: usize = 1 << 22;
 
 /// Filesystem discovery configuration independent of any language registry.
 #[derive(Clone, Debug)]
@@ -69,7 +69,7 @@ pub enum DiscoverySkip {
   UnsupportedLanguage,
   /// The file was empty, matching current CLI scan behavior.
   Empty,
-  /// Both the current CLI size and line-count thresholds were exceeded.
+  /// The file cannot fit in the index's unsigned 22-bit byte-offset domain.
   Oversized,
   /// The file was not valid UTF-8 or could not be read.
   Unreadable,
@@ -159,6 +159,10 @@ pub fn discover_files(
       report.skip_counts[DiscoverySkip::UnsupportedLanguage as usize] += 1;
       continue;
     }
+    if entry_size(&path).is_some_and(|size| size >= MAX_INDEXED_FILE_BYTES as u64) {
+      report.skip_counts[DiscoverySkip::Oversized as usize] += 1;
+      continue;
+    }
     let source = match fs::read_to_string(&path) {
       Ok(source) => source,
       Err(_) => {
@@ -170,7 +174,7 @@ pub fn discover_files(
       report.skip_counts[DiscoverySkip::Empty as usize] += 1;
       continue;
     }
-    if source.len() > MAX_FILE_SIZE && source.lines().count() > MAX_LINE_COUNT {
+    if source.len() >= MAX_INDEXED_FILE_BYTES {
       report.skip_counts[DiscoverySkip::Oversized as usize] += 1;
       continue;
     }
@@ -180,4 +184,8 @@ pub fn discover_files(
     .files
     .sort_by(|left, right| left.path.cmp(&right.path));
   Ok(report)
+}
+
+fn entry_size(path: &Path) -> Option<u64> {
+  fs::metadata(path).ok().map(|metadata| metadata.len())
 }

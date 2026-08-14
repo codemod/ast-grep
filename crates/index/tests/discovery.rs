@@ -49,3 +49,19 @@ fn override_globs_can_reinclude_ignored_paths() {
   let report = discover_files(&options, |_| true).unwrap();
   assert_eq!(report.files().len(), 1);
 }
+
+#[test]
+fn discovery_skips_files_that_cannot_fit_the_u22_offset_domain() {
+  let directory = tempfile::tempdir().unwrap();
+  let largest_supported = directory.path().join("largest.ts");
+  let first_unsupported = directory.path().join("too-large.ts");
+  fs::write(&largest_supported, vec![b'a'; (1 << 22) - 1]).unwrap();
+  fs::write(&first_unsupported, vec![b'b'; 1 << 22]).unwrap();
+
+  let options = DiscoveryOptions::new([directory.path().to_path_buf()]).unwrap();
+  let report = discover_files(&options, |_| true).unwrap();
+
+  assert_eq!(report.files().len(), 1);
+  assert_eq!(report.files()[0].path(), largest_supported);
+  assert_eq!(report.skipped(DiscoverySkip::Oversized), 1);
+}

@@ -26,6 +26,11 @@ impl RegexMatcher {
       regex: Regex::new(text)?,
     })
   }
+
+  /// Returns the exact source used to compile this matcher.
+  pub fn source(&self) -> &str {
+    self.regex.as_str()
+  }
 }
 
 impl Matcher for RegexMatcher {

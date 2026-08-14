@@ -252,7 +252,11 @@ impl ReferentRule {
       ReferentFormat::Param | ReferentFormat::Args(_) => RuleInspection::Unknown,
       ReferentFormat::IdRef => self
         .eval_local(inspect_rule)
-        .or_else(|| self.eval_global(|rule| rule.inspect().rule().clone()))
+        .or_else(|| {
+          self.eval_global(|rule| {
+            RuleInspection::GlobalUtility(Box::new(rule.inspect().rule().clone()))
+          })
+        })
         .unwrap_or(RuleInspection::Unknown),
     }
   }

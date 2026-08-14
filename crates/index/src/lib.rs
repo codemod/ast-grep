@@ -21,7 +21,8 @@ mod storage;
 mod update;
 
 pub use discovery::{
-  DiscoveredFile, DiscoveryError, DiscoveryOptions, DiscoveryReport, DiscoverySkip, discover_files,
+  DiscoveredFile, DiscoveryError, DiscoveryOptions, DiscoveryReport, DiscoverySkip,
+  MAX_INDEXED_FILE_BYTES, discover_files,
 };
 pub use document::{DocumentBuilder, IMMUTABLE_EDIT_ERROR, IndexedDoc, IndexedNode, ParseIdentity};
 pub use error::IndexError;
@@ -33,11 +34,12 @@ pub use ids::{
 pub use index::{
   DocumentCoordinate, DocumentPosting, FilePosting, NodeCoordinate, NodePosting,
   PROJECTION_SCHEMA_VERSION, PostingRepresentation, ProjectionAvailability, ProjectionBinding,
-  ProjectionBuilder, ProjectionError, ProjectionIndex, ProjectionStats, StructuralDistance,
+  ProjectionBuilder, ProjectionError, ProjectionIndex, ProjectionRouteBuilder,
+  ProjectionRouteIndex, ProjectionStats, StructuralDistance,
 };
 pub use query::{
   CandidatePlan, CandidatePosition, CandidateRange, DocumentCandidates, FileCandidates, FileScope,
-  FileSet, NodeCandidates, RelationTraversal, SearchExecutor, SearchReport, compile_rule,
+  FileSet, NodeCandidates, RelationTraversal, SearchExecutor, SearchReport, TextJoin, compile_rule,
 };
 pub use request::{
   CancellationToken, CandidateDomain, PlanStep, ProjectionKind, SearchLimits, SearchPlan,
@@ -49,8 +51,8 @@ pub use result::{
 };
 pub use rewrite::{RewritePreflightError, with_revalidated_match};
 pub use storage::{
-  SnapshotDocument, SnapshotFile, SnapshotReader, SnapshotStore, SnapshotWriter,
-  StorageByteAccounting, StorageError,
+  PreparedProjection, PreparedSource, SnapshotDocument, SnapshotFile, SnapshotReader,
+  SnapshotStore, SnapshotWriter, StorageByteAccounting, StorageError,
 };
 pub use update::{
   FileMutation, PreparedDocument, PreparedFile, UpdateBatch, apply_updates, compact_snapshot,

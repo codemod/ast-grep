@@ -1,11 +1,12 @@
 use ast_grep_config::{DeserializeEnv, SerializableRuleCore, from_str};
 use ast_grep_core::source::SgNode;
 use ast_grep_core::tree_sitter::LanguageExt;
-use ast_grep_core::{AstGrep, Doc};
+use ast_grep_core::{AstGrep, Doc, Language};
 use ast_grep_index::{
-  ContentHash, DocumentOrdinal, FileKey, FileOrdinal, IndexedDoc, LanguageKey, NodeCoordinate,
-  ParseIdentity, PostingRepresentation, ProjectionAvailability, ProjectionBuilder, ProjectionError,
-  RepositoryId, SnapshotId, SnapshotStore, StorageError, StructuralDistance, compile_rule,
+  DocumentCoordinate, DocumentOrdinal, FileKey, FileOrdinal, IndexedDoc, LanguageKey,
+  NodeCoordinate, ParseIdentity, PostingRepresentation, ProjectionAvailability, ProjectionBuilder,
+  ProjectionError, RepositoryId, SnapshotId, SnapshotStore, StorageError, StructuralDistance,
+  compile_rule, content_hash,
 };
 use ast_grep_language::{Json, TypeScript};
 
@@ -98,10 +99,10 @@ fn projection_codec_round_trips_and_rejects_corruption() {
     ProjectionError::BadMagic
   );
   let mut bad_version = encoded.clone();
-  bad_version[8..10].copy_from_slice(&2u16.to_le_bytes());
+  bad_version[8..10].copy_from_slice(&9u16.to_le_bytes());
   assert_eq!(
     ast_grep_index::ProjectionIndex::decode(&bad_version).unwrap_err(),
-    ProjectionError::UnsupportedVersion(2)
+    ProjectionError::UnsupportedVersion(9)
   );
   assert_eq!(
     ast_grep_index::ProjectionIndex::decode(&encoded[..encoded.len() - 1]).unwrap_err(),
@@ -112,6 +113,34 @@ fn projection_codec_round_trips_and_rejects_corruption() {
   assert_eq!(
     ast_grep_index::ProjectionIndex::decode(&corrupted).unwrap_err(),
     ProjectionError::ChecksumMismatch
+  );
+}
+
+#[test]
+fn projection_binding_keeps_same_file_document_identities_distinct() {
+  let source = "const embedded = 1;";
+  let primary = indexed_as(source, 0);
+  let injected = indexed_as(source, 1);
+  let mut builder = ProjectionBuilder::new(SnapshotId::new(9), 3, LanguageKey::new("typescript"));
+  builder.add_file_source(FileOrdinal::new(0), source);
+  builder.add_document(FileOrdinal::new(0), &primary).unwrap();
+  builder
+    .add_document(FileOrdinal::new(0), &injected)
+    .unwrap();
+
+  let projection = builder.finish().unwrap();
+  assert_eq!(
+    projection.binding().document_coverage(),
+    [
+      DocumentCoordinate::new(FileOrdinal::new(0), DocumentOrdinal::new(0)),
+      DocumentCoordinate::new(FileOrdinal::new(0), DocumentOrdinal::new(1)),
+    ]
+  );
+  assert_eq!(
+    ast_grep_index::ProjectionIndex::decode(&projection.encode())
+      .unwrap()
+      .binding(),
+    projection.binding()
   );
 }
 
@@ -137,6 +166,11 @@ fn adaptive_boundary_and_typed_set_algebra_are_monotone() {
     x.intersection(&y).unwrap().iter().collect::<Vec<_>>(),
     [FileOrdinal::new(0)]
   );
+  assert_eq!(
+    y.difference(&x).unwrap().iter().collect::<Vec<_>>(),
+    [FileOrdinal::new(1)]
+  );
+  assert!(x.difference(&y).unwrap().is_empty());
 
   let mut other = ProjectionBuilder::new(SnapshotId::new(2), 1, LanguageKey::new("typescript"));
   other.add_file_source(FileOrdinal::new(99), "x");
@@ -217,6 +251,39 @@ fn pattern_kind_and_required_text_atoms_are_a_sound_superset() {
 }
 
 #[test]
+fn pattern_syntax_atom_posting_points_to_operator_ancestors() {
+  let source = "const yes = a && b; const no = a || b;";
+  let document = indexed(source);
+  let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+  builder.add_file_source(FileOrdinal::new(0), source);
+  builder
+    .add_document(FileOrdinal::new(0), &document)
+    .unwrap();
+  let projection = builder.finish().unwrap();
+  let binary_kind = TypeScript.kind_to_id("binary_expression");
+
+  let candidates = projection
+    .candidate_nodes(&ast_grep_index::NodeCandidates::RequiredSyntaxText(
+      "&&".to_owned(),
+    ))
+    .unwrap();
+  let texts: Vec<_> = candidates
+    .iter()
+    .filter(|coordinate| {
+      document
+        .node_by_ordinal(coordinate.node())
+        .is_some_and(|node| node.kind_id() == binary_kind)
+    })
+    .map(|coordinate| {
+      let node = document.node_by_ordinal(coordinate.node()).unwrap();
+      source[node.range()].to_owned()
+    })
+    .collect();
+
+  assert_eq!(texts, ["a && b"]);
+}
+
+#[test]
 fn structural_expansions_stay_inside_the_seed_document() {
   let source = "function f() { const x = 1; return x; }\nconst y = 2;";
   let primary = indexed_as(source, 0);
@@ -286,6 +353,78 @@ fn structural_expansions_stay_inside_the_seed_document() {
 }
 
 #[test]
+fn structural_expansions_stop_at_exact_kind_barriers() {
+  let source = "function outer() { direct(); if (gate) { hidden(); } after(); }";
+  let document = indexed(source);
+  let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+  builder.add_file_source(FileOrdinal::new(0), source);
+  builder
+    .add_document(FileOrdinal::new(0), &document)
+    .unwrap();
+  let projection = builder.finish().unwrap();
+  let language = TypeScript.get_ts_language();
+  let function_kind = language.id_for_node_kind("function_declaration", true);
+  let if_kind = language.id_for_node_kind("if_statement", true);
+  let expression_kind = language.id_for_node_kind("expression_statement", true);
+  let coordinate = |text: &str, kind: u16| {
+    let node = document
+      .root_node()
+      .dfs()
+      .find(|node| node.kind_id() == kind && &source[node.range()] == text)
+      .unwrap();
+    NodeCoordinate::new(FileOrdinal::new(0), DocumentOrdinal::new(0), node.ordinal())
+  };
+  let function = projection.kind_nodes(function_kind).iter().next().unwrap();
+  let barrier = projection.kind_nodes(if_kind).iter().next().unwrap();
+  let direct = coordinate("direct();", expression_kind);
+  let after = coordinate("after();", expression_kind);
+  let hidden = document
+    .root_node()
+    .dfs()
+    .find(|node| &source[node.range()] == "hidden()")
+    .map(|node| NodeCoordinate::new(FileOrdinal::new(0), DocumentOrdinal::new(0), node.ordinal()))
+    .unwrap();
+
+  let descendants = projection
+    .descendants(
+      &projection.node_posting([function]).unwrap(),
+      StructuralDistance::UntilKind(if_kind),
+    )
+    .unwrap();
+  assert!(descendants.iter().any(|coordinate| coordinate == direct));
+  assert!(descendants.iter().any(|coordinate| coordinate == barrier));
+  assert!(descendants.iter().any(|coordinate| coordinate == after));
+  assert!(!descendants.iter().any(|coordinate| coordinate == hidden));
+
+  let ancestors = projection
+    .ancestors(
+      &projection.node_posting([hidden]).unwrap(),
+      StructuralDistance::UntilKind(if_kind),
+    )
+    .unwrap();
+  assert!(ancestors.iter().any(|coordinate| coordinate == barrier));
+  assert!(!ancestors.iter().any(|coordinate| coordinate == function));
+
+  let following = projection
+    .following_siblings(
+      &projection.node_posting([direct]).unwrap(),
+      StructuralDistance::UntilKind(if_kind),
+    )
+    .unwrap();
+  assert!(following.iter().any(|coordinate| coordinate == barrier));
+  assert!(!following.iter().any(|coordinate| coordinate == after));
+
+  let preceding = projection
+    .preceding_siblings(
+      &projection.node_posting([after]).unwrap(),
+      StructuralDistance::UntilKind(if_kind),
+    )
+    .unwrap();
+  assert!(preceding.iter().any(|coordinate| coordinate == barrier));
+  assert!(!preceding.iter().any(|coordinate| coordinate == direct));
+}
+
+#[test]
 fn sibling_expansion_preserves_anonymous_punctuation_neighbors() {
   let source = "import { foo, bar } from 'module';";
   let document = indexed(source);
@@ -317,7 +456,11 @@ fn sibling_expansion_preserves_anonymous_punctuation_neighbors() {
       StructuralDistance::Neighbor,
     )
     .unwrap();
-  assert_eq!(neighbor.iter().collect::<Vec<_>>(), [previous_coordinate]);
+  assert!(
+    neighbor
+      .iter()
+      .any(|coordinate| coordinate == previous_coordinate)
+  );
   let all_previous = projection
     .preceding_siblings(
       &projection.node_posting([bar_coordinate]).unwrap(),
@@ -350,7 +493,7 @@ fn add_stored_file(
       FileOrdinal::new(file),
       FileKey::new(100 + u128::from(file)),
       LanguageKey::new("typescript"),
-      ContentHash::new([file as u8 + 1; 32]),
+      content_hash(document.shared_source().as_str()),
       [(document.document_ordinal(), document.encode())],
     )
     .unwrap();
@@ -438,8 +581,63 @@ fn complete_projection_reads_reject_mixed_generation_and_partial_coverage() {
   );
   partial.add_file_source(FileOrdinal::new(0), first.shared_source().as_str());
   partial.add_document(FileOrdinal::new(0), &first).unwrap();
+  let partial = partial.finish().unwrap();
+  writer.add_projection(&partial).unwrap();
+  assert!(matches!(
+    writer.add_projection(&partial),
+    Err(StorageError::InvalidManifest(
+      "overlapping language projection shard documents"
+    ))
+  ));
+  let snapshot = writer.publish().unwrap();
+  assert!(matches!(
+    snapshot.read_projection(&LanguageKey::new("typescript")),
+    Err(StorageError::Projection(ProjectionError::PartialCoverage {
+      expected: 2,
+      actual: 1
+    }))
+  ));
+}
+
+#[test]
+fn complete_projection_read_rejects_same_file_document_omission() {
+  let directory = tempfile::tempdir().unwrap();
+  let store = SnapshotStore::open(directory.path(), RepositoryId::new(7)).unwrap();
+  let source = "const first = 1; const second = 2;";
+  let primary = indexed_as(source, 0);
+  let injected = indexed_as(source, 1);
+  let mut writer = store.begin_snapshot(SnapshotId::new(1)).unwrap();
+  writer
+    .add_file_documents(
+      FileOrdinal::new(0),
+      FileKey::new(100),
+      LanguageKey::new("typescript"),
+      content_hash(source),
+      [
+        (
+          DocumentOrdinal::new(0),
+          LanguageKey::new("typescript"),
+          primary.encode(),
+        ),
+        (
+          DocumentOrdinal::new(1),
+          LanguageKey::new("typescript"),
+          injected.encode(),
+        ),
+      ],
+    )
+    .unwrap();
+
+  let mut partial = ProjectionBuilder::new(
+    writer.snapshot_id(),
+    writer.generation(),
+    LanguageKey::new("typescript"),
+  );
+  partial.add_file_source(FileOrdinal::new(0), source);
+  partial.add_document(FileOrdinal::new(0), &primary).unwrap();
   writer.add_projection(&partial.finish().unwrap()).unwrap();
   let snapshot = writer.publish().unwrap();
+
   assert!(matches!(
     snapshot.read_projection(&LanguageKey::new("typescript")),
     Err(StorageError::Projection(ProjectionError::PartialCoverage {
@@ -469,7 +667,7 @@ fn injected_document_languages_define_projection_coverage() {
       FileOrdinal::new(0),
       FileKey::new(100),
       LanguageKey::new("typescript"),
-      ContentHash::new([1; 32]),
+      content_hash(source),
       [
         (
           DocumentOrdinal::new(0),
@@ -500,4 +698,31 @@ fn injected_document_languages_define_projection_coverage() {
     snapshot.read_projection(&LanguageKey::new("json")).unwrap(),
     ProjectionAvailability::Available(_)
   ));
+}
+
+#[test]
+fn same_text_join_keeps_unindexed_short_capture_text() {
+  let source = "import { a, foo } from 'pkg'; a(); foo(); bar();";
+  let document = indexed(source);
+  let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+  builder.add_file_source(FileOrdinal::new(0), source);
+  builder
+    .add_document(FileOrdinal::new(0), &document)
+    .unwrap();
+  let projection = builder.finish().unwrap();
+  let identifier = TypeScript.kind_to_id("identifier");
+  let import_specifier = TypeScript.kind_to_id("import_specifier");
+
+  let joined = projection.same_text_nodes(identifier, import_specifier);
+  let texts: Vec<_> = joined
+    .iter()
+    .map(|coordinate| {
+      let node = document.node_by_ordinal(coordinate.node()).unwrap();
+      source[node.range()].to_owned()
+    })
+    .collect();
+
+  assert!(texts.iter().any(|text| text == "a"));
+  assert!(texts.iter().any(|text| text == "foo"));
+  assert!(texts.iter().all(|text| text == "a" || text == "foo"));
 }

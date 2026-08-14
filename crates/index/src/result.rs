@@ -311,12 +311,25 @@ pub type SearchItem = Result<MatchRecord, IndexError>;
 pub struct SearchMetrics {
   /// Files whose canonical data or projections were examined.
   pub files_examined: u64,
+  /// Snapshot catalog documents consulted while resolving candidate coordinates.
+  #[serde(default)]
+  pub catalog_documents_consulted: u64,
   /// Primary and injected documents examined.
   pub documents_examined: u64,
   /// Candidate nodes presented for exact verification.
   pub candidates_examined: u64,
   /// Indexed source and projection bytes touched.
   pub bytes_touched: u64,
+  /// Exact source bytes read without decoding the canonical CST payload.
+  pub source_bytes_touched: u64,
+  /// Canonical CST bytes decoded for fallback verification.
+  pub canonical_cst_bytes_touched: u64,
+  /// Persisted structural projection bytes decoded for candidate lookup.
+  #[serde(default)]
+  pub projection_graph_bytes_touched: u64,
+  /// Persisted text projection bytes decoded for candidate lookup.
+  #[serde(default)]
+  pub projection_text_bytes_touched: u64,
   /// Exact matches emitted to the caller.
   pub matches_emitted: u64,
 }

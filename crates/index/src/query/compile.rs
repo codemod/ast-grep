@@ -1,27 +1,102 @@
 //! Translation from config-owned normalized inspection to conservative IR.
 
 use super::ir::{
-  CandidatePlan, CandidatePosition, CandidateRange, DocumentCandidates, FileCandidates,
-  NodeCandidates, RelationTraversal,
+  CandidatePlan, CandidatePosition, CandidateRange, NodeCandidates, RelationTraversal, TextJoin,
 };
 use crate::LanguageKey;
 use ast_grep_config::{
   PositionInspection, RelationInspection, RuleCore, RuleInspection, StopByInspection,
 };
+use std::collections::BTreeMap;
 
 /// Compiles a rule into a language-bound conservative candidate plan.
 ///
 /// The returned expression is always a superset of exact matches. Regexes
 /// without a proven required literal, opaque matchers, root metavariable
 /// constraints, and other unsupported shapes widen to their applicable
-/// universe. The borrowed [`RuleCore`] remains the sole exact verifier.
+/// universe. The borrowed [`RuleCore`] verifies plans that the projection
+/// compiler cannot prove exactly.
 pub fn compile_rule(language: LanguageKey, verifier: &RuleCore) -> CandidatePlan<'_> {
   let inspection = verifier.inspect();
+  let exact_candidates = (!inspection.has_constraints())
+    .then(|| compile_exact(inspection.rule()))
+    .flatten();
   CandidatePlan {
     language,
     candidates: compile_inspection(inspection.rule()),
     verifier,
     verifier_has_constraints: inspection.has_constraints(),
+    text_joins: compile_text_joins(inspection.rule()),
+    exact_candidates,
+  }
+}
+
+fn compile_text_joins(inspection: &RuleInspection) -> Vec<TextJoin> {
+  let Some(root_kind) = direct_kind(inspection) else {
+    return Vec::new();
+  };
+  let mut captures = BTreeMap::<String, Vec<u16>>::new();
+  collect_capture_contexts(inspection, Some(root_kind), &mut captures);
+  captures
+    .into_values()
+    .flat_map(|kinds| {
+      let has_root = kinds.contains(&root_kind);
+      kinds.into_iter().filter_map(move |related_kind| {
+        (has_root && related_kind != root_kind).then_some(TextJoin {
+          root_kind,
+          related_kind,
+        })
+      })
+    })
+    .collect()
+}
+
+fn collect_capture_contexts(
+  inspection: &RuleInspection,
+  inherited_kind: Option<u16>,
+  captures: &mut BTreeMap<String, Vec<u16>>,
+) {
+  match inspection {
+    RuleInspection::Pattern {
+      kind_id, capture, ..
+    } => {
+      if let (Some(capture), Some(kind)) = (capture, kind_id.or(inherited_kind)) {
+        let kinds = captures.entry(capture.clone()).or_default();
+        if !kinds.contains(&kind) {
+          kinds.push(kind);
+        }
+      }
+    }
+    RuleInspection::All(parts) => {
+      let context = direct_kind(inspection).or(inherited_kind);
+      for part in parts {
+        collect_capture_contexts(part, context, captures);
+      }
+    }
+    // Captures from mutually exclusive branches do not coexist on every
+    // successful path, so merging them cannot prove a required text join.
+    RuleInspection::Any(_) => {}
+    RuleInspection::Inside(relation)
+    | RuleInspection::Has(relation)
+    | RuleInspection::Precedes(relation)
+    | RuleInspection::Follows(relation) => {
+      collect_capture_contexts(&relation.rule, None, captures);
+    }
+    RuleInspection::Not(_) => {}
+    _ => {}
+  }
+}
+
+fn direct_kind(inspection: &RuleInspection) -> Option<u16> {
+  match inspection {
+    RuleInspection::Kind { kind_id } => Some(*kind_id),
+    RuleInspection::Pattern { kind_id, .. } => *kind_id,
+    RuleInspection::All(parts) => parts.iter().find_map(|part| match part {
+      RuleInspection::Kind { kind_id } => Some(*kind_id),
+      RuleInspection::Pattern { kind_id, .. } => *kind_id,
+      _ => None,
+    }),
+    _ => None,
   }
 }
 
@@ -30,9 +105,11 @@ fn compile_inspection(inspection: &RuleInspection) -> NodeCandidates {
     RuleInspection::Pattern {
       kind_id,
       fixed_string,
+      ..
     } => compile_pattern(*kind_id, fixed_string.as_deref()),
     RuleInspection::Kind { kind_id } => NodeCandidates::Kind(*kind_id),
-    RuleInspection::Regex | RuleInspection::Unknown => NodeCandidates::Unknown,
+    RuleInspection::Regex { source } => compile_regex(source),
+    RuleInspection::Unknown => NodeCandidates::Unknown,
     RuleInspection::Range(range) => NodeCandidates::Range(CandidateRange {
       start: compile_position(&range.start),
       end: compile_position(&range.end),
@@ -64,8 +141,77 @@ fn compile_inspection(inspection: &RuleInspection) -> NodeCandidates {
     },
     RuleInspection::All(rules) => intersect(rules.iter().map(compile_inspection).collect()),
     RuleInspection::Any(rules) => union(rules.iter().map(compile_inspection).collect()),
-    RuleInspection::Not(_) => NodeCandidates::All,
+    RuleInspection::Not(inner) => compile_exact(inner)
+      .map(|exact| NodeCandidates::ExcludeExact(Box::new(exact)))
+      .unwrap_or(NodeCandidates::All),
+    RuleInspection::GlobalUtility(inner) => compile_inspection(inner),
     _ => NodeCandidates::Unknown,
+  }
+}
+
+fn compile_exact(inspection: &RuleInspection) -> Option<NodeCandidates> {
+  match inspection {
+    RuleInspection::Kind { kind_id } => Some(NodeCandidates::Kind(*kind_id)),
+    RuleInspection::Inside(relation) if relation.field_id.is_none() => exact_relation(relation)
+      .map(|(outer, traversal)| NodeCandidates::Inside {
+        outer: Box::new(outer),
+        traversal,
+        field_id: None,
+      }),
+    RuleInspection::Has(relation) if relation.field_id.is_none() => {
+      exact_relation(relation).map(|(inner, traversal)| NodeCandidates::Has {
+        inner: Box::new(inner),
+        traversal,
+        field_id: None,
+      })
+    }
+    RuleInspection::All(parts) => parts
+      .iter()
+      .map(compile_exact)
+      .collect::<Option<Vec<_>>>()
+      .map(intersect),
+    RuleInspection::Any(parts) => parts
+      .iter()
+      .map(compile_exact)
+      .collect::<Option<Vec<_>>>()
+      .map(union),
+    _ => None,
+  }
+}
+
+fn exact_relation(relation: &RelationInspection) -> Option<(NodeCandidates, RelationTraversal)> {
+  let related = compile_exact(&relation.rule)?;
+  let traversal = match relation.stop_by {
+    StopByInspection::Neighbor => RelationTraversal::Neighbor,
+    StopByInspection::End => RelationTraversal::Unbounded,
+    _ => return None,
+  };
+  Some((related, traversal))
+}
+
+fn compile_regex(source: &str) -> NodeCandidates {
+  let Ok(hir) = regex_syntax::Parser::new().parse(source) else {
+    return NodeCandidates::Unknown;
+  };
+  regex_nodes(&hir)
+}
+
+fn regex_nodes(hir: &regex_syntax::hir::Hir) -> NodeCandidates {
+  use regex_syntax::hir::HirKind;
+  match hir.kind() {
+    HirKind::Literal(literal) => std::str::from_utf8(&literal.0)
+      .ok()
+      .filter(|literal| !literal.is_empty())
+      .map_or(NodeCandidates::All, |literal| {
+        NodeCandidates::RequiredText(literal.to_owned())
+      }),
+    HirKind::Capture(capture) => regex_nodes(&capture.sub),
+    HirKind::Repetition(repetition) if repetition.min > 0 => regex_nodes(&repetition.sub),
+    HirKind::Concat(parts) => intersect(parts.iter().map(regex_nodes).collect()),
+    HirKind::Alternation(parts) => union(parts.iter().map(regex_nodes).collect()),
+    HirKind::Empty | HirKind::Class(_) | HirKind::Look(_) | HirKind::Repetition(_) => {
+      NodeCandidates::All
+    }
   }
 }
 
@@ -75,11 +221,7 @@ fn compile_pattern(kind_id: Option<u16>, fixed_string: Option<&str>) -> NodeCand
     candidates.push(NodeCandidates::Kind(kind_id));
   }
   if let Some(fixed_string) = fixed_string {
-    candidates.push(NodeCandidates::FromDocuments(Box::new(
-      DocumentCandidates::FromFiles(Box::new(FileCandidates::RequiredText(
-        fixed_string.to_string(),
-      ))),
-    )));
+    candidates.push(NodeCandidates::RequiredSyntaxText(fixed_string.to_string()));
   }
   intersect(candidates)
 }
@@ -94,7 +236,11 @@ fn compile_position(position: &PositionInspection) -> CandidatePosition {
 fn relation_traversal(relation: &RelationInspection) -> RelationTraversal {
   match &relation.stop_by {
     StopByInspection::Neighbor => RelationTraversal::Neighbor,
-    StopByInspection::End | StopByInspection::Rule(_) => RelationTraversal::Unbounded,
+    StopByInspection::End => RelationTraversal::Unbounded,
+    StopByInspection::Rule(stop) => match stop.as_ref() {
+      RuleInspection::Kind { kind_id } => RelationTraversal::UntilKind(*kind_id),
+      _ => RelationTraversal::Unbounded,
+    },
     _ => RelationTraversal::Unbounded,
   }
 }

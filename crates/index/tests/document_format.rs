@@ -42,10 +42,10 @@ fn rejects_bad_magic_version_truncation_and_payload_corruption() {
   ));
 
   let mut bad_version = bytes.clone();
-  bad_version[VERSION_OFFSET..VERSION_OFFSET + 2].copy_from_slice(&2u16.to_le_bytes());
+  bad_version[VERSION_OFFSET..VERSION_OFFSET + 2].copy_from_slice(&3u16.to_le_bytes());
   assert!(matches!(
     IndexedDoc::open(&bad_version, TypeScript, &identity()),
-    Err(DocumentFormatError::UnsupportedVersion(2))
+    Err(DocumentFormatError::UnsupportedVersion(3))
   ));
 
   let mut bad_format = bytes.clone();
@@ -130,5 +130,21 @@ fn rejects_header_grammar_fingerprint_corruption_before_decoding() {
   assert_eq!(
     IndexedDoc::open(&bytes, TypeScript, &identity()).unwrap_err(),
     DocumentFormatError::ParseIdentityMismatch("grammar")
+  );
+}
+
+#[test]
+fn compact_codec_uses_less_than_twenty_bytes_per_node_excluding_source() {
+  let source = "const value = { answer: 42 };\n".repeat(2_000);
+  let parsed = TypeScript.ast_grep(&source);
+  let document =
+    IndexedDoc::from_tree(parsed.root().get_doc(), DocumentOrdinal::new(0), identity()).unwrap();
+  let encoded = document.encode();
+  let non_source_bytes = encoded.len() - source.len();
+
+  assert!(
+    non_source_bytes < document.node_count() * 20,
+    "{non_source_bytes} bytes for {} nodes",
+    document.node_count()
   );
 }

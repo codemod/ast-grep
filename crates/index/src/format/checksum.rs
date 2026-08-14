@@ -10,6 +10,7 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Incremental form of the format-local integrity digest.
+#[derive(Clone, Copy)]
 pub(crate) struct Digest {
   lanes: [u64; 4],
 }
@@ -35,8 +36,8 @@ impl Digest {
 
   pub(crate) fn update(&mut self, bytes: &[u8]) {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    for hash in &mut self.lanes {
-      for &byte in bytes {
+    for &byte in bytes {
+      for hash in &mut self.lanes {
         *hash ^= u64::from(byte);
         *hash = hash.wrapping_mul(PRIME);
         *hash ^= *hash >> 32;
@@ -50,5 +51,23 @@ impl Digest {
       output[lane * 8..(lane + 1) * 8].copy_from_slice(&hash.to_le_bytes());
     }
     output
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{Digest, digest};
+
+  #[test]
+  fn incremental_digest_is_independent_of_chunk_boundaries() {
+    let bytes = b"the exact same persistent bytes must have one digest";
+    let expected = digest(bytes);
+    for width in 1..=bytes.len() {
+      let mut incremental = Digest::new();
+      for chunk in bytes.chunks(width) {
+        incremental.update(chunk);
+      }
+      assert_eq!(incremental.finish(), expected, "chunk width {width}");
+    }
   }
 }

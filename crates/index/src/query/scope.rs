@@ -130,11 +130,19 @@ impl FileScope {
   pub fn contains(&self, snapshot: &Snapshot, ordinal: FileOrdinal) -> Result<bool, IndexError> {
     self.validate(snapshot)?;
     snapshot.validate_ordinal(ordinal)?;
-    Ok(match self {
+    Ok(self.contains_validated(ordinal))
+  }
+
+  pub(crate) const fn is_all(&self) -> bool {
+    matches!(self, Self::All { .. })
+  }
+
+  pub(crate) fn contains_validated(&self, ordinal: FileOrdinal) -> bool {
+    match self {
       Self::All { .. } => true,
       Self::Include(files) => files.contains(ordinal),
       Self::Exclude(files) => !files.contains(ordinal),
-    })
+    }
   }
 
   /// Returns whether the validated scope selects no files.

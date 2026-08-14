@@ -148,12 +148,32 @@ impl<T: Copy + Ord> PostingSet<T> {
   }
 
   pub(crate) fn all(universe: Arc<[T]>) -> Self {
-    let ranks = (0..universe.len() as u32).collect();
-    Self::from_ranks(universe, ranks)
+    let len = universe.len();
+    let mut bits = vec![u64::MAX; len.div_ceil(64)];
+    if let Some(last) = bits.last_mut()
+      && !len.is_multiple_of(64)
+    {
+      *last = (1u64 << (len % 64)) - 1;
+    }
+    Self {
+      universe,
+      repr: Repr::Dense(bits),
+      len,
+    }
   }
 
   pub(crate) fn empty(universe: Arc<[T]>) -> Self {
     Self::from_ranks(universe, Vec::new())
+  }
+
+  pub(crate) fn from_sorted_ranks(universe: Arc<[T]>, ranks: Vec<u32>) -> Option<Self> {
+    let valid = ranks.iter().enumerate().all(|(index, &rank)| {
+      (rank as usize) < universe.len()
+        && index
+          .checked_sub(1)
+          .is_none_or(|previous| ranks[previous] < rank)
+    });
+    valid.then(|| Self::from_ranks(universe, ranks))
   }
 
   fn from_ranks(universe: Arc<[T]>, ranks: Vec<u32>) -> Self {
@@ -175,6 +195,20 @@ impl<T: Copy + Ord> PostingSet<T> {
     }
   }
 
+  fn from_dense(universe: Arc<[T]>, bits: Vec<u64>) -> Self {
+    let len: usize = bits.iter().map(|word| word.count_ones() as usize).sum();
+    if len.saturating_mul(DENSE_DIVISOR) < universe.len() {
+      let ranks = dense_ranks(&bits, universe.len()).collect();
+      Self::from_ranks(universe, ranks)
+    } else {
+      Self {
+        universe,
+        repr: Repr::Dense(bits),
+        len,
+      }
+    }
+  }
+
   pub(crate) fn representation(&self) -> PostingRepresentation {
     match self.repr {
       Repr::Sparse(_) => PostingRepresentation::Sparse,
@@ -193,16 +227,7 @@ impl<T: Copy + Ord> PostingSet<T> {
   pub(crate) fn ranks(&self) -> Vec<u32> {
     match &self.repr {
       Repr::Sparse(ranks) => ranks.clone(),
-      Repr::Dense(bits) => bits
-        .iter()
-        .enumerate()
-        .flat_map(|(word_index, &word)| {
-          (0..64).filter_map(move |bit| {
-            let rank = word_index * 64 + bit;
-            (rank < self.universe.len() && word & (1 << bit) != 0).then_some(rank as u32)
-          })
-        })
-        .collect(),
+      Repr::Dense(bits) => dense_ranks(bits, self.universe.len()).collect(),
     }
   }
 
@@ -223,20 +248,91 @@ impl<T: Copy + Ord> PostingSet<T> {
   }
 
   pub(crate) fn union(&self, other: &Self) -> Option<Self> {
-    self.same_universe(other).then(|| {
-      let values = self.ranks().into_iter().chain(other.ranks());
-      let ranks = values.collect::<BTreeSet<_>>().into_iter().collect();
-      Self::from_ranks(Arc::clone(&self.universe), ranks)
-    })
+    self
+      .same_universe(other)
+      .then(|| match (&self.repr, &other.repr) {
+        (Repr::Sparse(left), Repr::Sparse(right)) => Self::from_ranks(
+          Arc::clone(&self.universe),
+          merge_sparse(left, right, MergeOperation::Union),
+        ),
+        (Repr::Dense(left), Repr::Dense(right)) => Self::from_dense(
+          Arc::clone(&self.universe),
+          left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| left | right)
+            .collect(),
+        ),
+        (Repr::Sparse(sparse), Repr::Dense(dense)) | (Repr::Dense(dense), Repr::Sparse(sparse)) => {
+          let mut bits = dense.clone();
+          for &rank in sparse {
+            bits[rank as usize / 64] |= 1 << (rank % 64);
+          }
+          Self::from_dense(Arc::clone(&self.universe), bits)
+        }
+      })
   }
 
   pub(crate) fn intersection(&self, other: &Self) -> Option<Self> {
-    self.same_universe(other).then(|| {
-      let left: BTreeSet<_> = self.ranks().into_iter().collect();
-      let right: BTreeSet<_> = other.ranks().into_iter().collect();
-      let ranks = left.intersection(&right).copied().collect();
-      Self::from_ranks(Arc::clone(&self.universe), ranks)
-    })
+    self
+      .same_universe(other)
+      .then(|| match (&self.repr, &other.repr) {
+        (Repr::Sparse(left), Repr::Sparse(right)) => Self::from_ranks(
+          Arc::clone(&self.universe),
+          merge_sparse(left, right, MergeOperation::Intersection),
+        ),
+        (Repr::Dense(left), Repr::Dense(right)) => Self::from_dense(
+          Arc::clone(&self.universe),
+          left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| left & right)
+            .collect(),
+        ),
+        (Repr::Sparse(sparse), Repr::Dense(dense)) | (Repr::Dense(dense), Repr::Sparse(sparse)) => {
+          Self::from_ranks(
+            Arc::clone(&self.universe),
+            sparse
+              .iter()
+              .copied()
+              .filter(|rank| dense[*rank as usize / 64] & (1 << (*rank % 64)) != 0)
+              .collect(),
+          )
+        }
+      })
+  }
+
+  pub(crate) fn difference(&self, other: &Self) -> Option<Self> {
+    self
+      .same_universe(other)
+      .then(|| match (&self.repr, &other.repr) {
+        (Repr::Sparse(left), Repr::Sparse(right)) => {
+          Self::from_ranks(Arc::clone(&self.universe), difference_sparse(left, right))
+        }
+        (Repr::Dense(left), Repr::Dense(right)) => Self::from_dense(
+          Arc::clone(&self.universe),
+          left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| left & !right)
+            .collect(),
+        ),
+        (Repr::Dense(dense), Repr::Sparse(sparse)) => {
+          let mut bits = dense.clone();
+          for &rank in sparse {
+            bits[rank as usize / 64] &= !(1 << (rank % 64));
+          }
+          Self::from_dense(Arc::clone(&self.universe), bits)
+        }
+        (Repr::Sparse(sparse), Repr::Dense(dense)) => Self::from_ranks(
+          Arc::clone(&self.universe),
+          sparse
+            .iter()
+            .copied()
+            .filter(|rank| dense[*rank as usize / 64] & (1 << (*rank % 64)) == 0)
+            .collect(),
+        ),
+      })
   }
 
   pub(crate) fn universe(&self) -> &Arc<[T]> {
@@ -246,6 +342,78 @@ impl<T: Copy + Ord> PostingSet<T> {
   fn same_universe(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.universe, &other.universe) || self.universe == other.universe
   }
+}
+
+#[derive(Clone, Copy)]
+enum MergeOperation {
+  Union,
+  Intersection,
+}
+
+fn merge_sparse(left: &[u32], right: &[u32], operation: MergeOperation) -> Vec<u32> {
+  let mut merged = Vec::with_capacity(match operation {
+    MergeOperation::Union => left.len().saturating_add(right.len()),
+    MergeOperation::Intersection => left.len().min(right.len()),
+  });
+  let (mut left_index, mut right_index) = (0, 0);
+  while left_index < left.len() && right_index < right.len() {
+    match left[left_index].cmp(&right[right_index]) {
+      std::cmp::Ordering::Less => {
+        if matches!(operation, MergeOperation::Union) {
+          merged.push(left[left_index]);
+        }
+        left_index += 1;
+      }
+      std::cmp::Ordering::Greater => {
+        if matches!(operation, MergeOperation::Union) {
+          merged.push(right[right_index]);
+        }
+        right_index += 1;
+      }
+      std::cmp::Ordering::Equal => {
+        merged.push(left[left_index]);
+        left_index += 1;
+        right_index += 1;
+      }
+    }
+  }
+  if matches!(operation, MergeOperation::Union) {
+    merged.extend_from_slice(&left[left_index..]);
+    merged.extend_from_slice(&right[right_index..]);
+  }
+  merged
+}
+
+fn difference_sparse(left: &[u32], right: &[u32]) -> Vec<u32> {
+  let mut output = Vec::with_capacity(left.len());
+  let (mut left_index, mut right_index) = (0, 0);
+  while left_index < left.len() && right_index < right.len() {
+    match left[left_index].cmp(&right[right_index]) {
+      std::cmp::Ordering::Less => {
+        output.push(left[left_index]);
+        left_index += 1;
+      }
+      std::cmp::Ordering::Greater => right_index += 1,
+      std::cmp::Ordering::Equal => {
+        left_index += 1;
+        right_index += 1;
+      }
+    }
+  }
+  output.extend_from_slice(&left[left_index..]);
+  output
+}
+
+fn dense_ranks(bits: &[u64], universe_len: usize) -> impl Iterator<Item = u32> + '_ {
+  bits
+    .iter()
+    .enumerate()
+    .flat_map(move |(word_index, &word)| {
+      (0..64).filter_map(move |bit| {
+        let rank = word_index * 64 + bit;
+        (rank < universe_len && word & (1 << bit) != 0).then_some(rank as u32)
+      })
+    })
 }
 
 macro_rules! posting {
@@ -292,6 +460,15 @@ macro_rules! posting {
           .map(Self)
           .ok_or(super::ProjectionError::DomainMismatch)
       }
+
+      /// Removes coordinates in `other` from this posting in the same domain.
+      pub fn difference(&self, other: &Self) -> Result<Self, super::ProjectionError> {
+        self
+          .0
+          .difference(&other.0)
+          .map(Self)
+          .ok_or(super::ProjectionError::DomainMismatch)
+      }
     }
   };
 }
@@ -299,3 +476,9 @@ macro_rules! posting {
 posting!(FilePosting, FileOrdinal);
 posting!(DocumentPosting, DocumentCoordinate);
 posting!(NodePosting, NodeCoordinate);
+
+impl NodePosting {
+  pub(crate) fn ranks(&self) -> Vec<u32> {
+    self.0.ranks()
+  }
+}

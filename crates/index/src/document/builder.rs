@@ -54,10 +54,24 @@ impl<'a> DocumentBuilder<'a> {
     let mut state = BuildState::default();
     state.push_node(parsed.tree.root_node(), None, None)?;
     state.finish_subtree_ends()?;
+    let newline_offsets = source
+      .bytes()
+      .enumerate()
+      .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset as u32))
+      .collect();
+    let mut fields_by_runtime_id: Vec<_> = state
+      .fields
+      .iter()
+      .enumerate()
+      .map(|(ordinal, field)| (field.runtime_id, ordinal as u32))
+      .collect();
+    fields_by_runtime_id.sort_unstable();
     let arena = Arc::new(Arena {
       nodes: state.nodes,
       kinds: state.kinds,
       fields: state.fields,
+      fields_by_runtime_id,
+      newline_offsets,
     });
 
     Ok(IndexedDoc::from_parts(
@@ -93,8 +107,6 @@ impl BuildState {
       Some(name) => self.field_ordinal(name, node.language())?,
       None => NONE,
     };
-    let start = node.start_position();
-    let end = node.end_position();
     let child_count = u32::try_from(node.child_count())
       .map_err(|_| DocumentFormatError::LimitExceeded("child count"))?;
     self.nodes.push(PackedNode {
@@ -110,12 +122,8 @@ impl BuildState {
       child_count,
       kind,
       field,
-      start_byte: node.start_byte() as u64,
-      end_byte: node.end_byte() as u64,
-      start_row: checked_u32(start.row, "position row")?,
-      start_column: checked_u32(start.column, "position column")?,
-      end_row: checked_u32(end.row, "position row")?,
-      end_column: checked_u32(end.column, "position column")?,
+      start_byte: checked_u32(node.start_byte(), "start byte")?,
+      end_byte: checked_u32(node.end_byte(), "end byte")?,
       flags: (u8::from(node.is_named()) * NAMED)
         | (u8::from(node.is_missing()) * MISSING)
         | (u8::from(node.is_error()) * ERROR)

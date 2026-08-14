@@ -1,6 +1,8 @@
 use ast_grep_config::{
-  DeserializeEnv, RuleInspection, SerializableRuleCore, StopByInspection, from_str,
+  DeserializeEnv, RuleInspection, SerializableGlobalRule, SerializableRuleCore, StopByInspection,
+  from_str,
 };
+use ast_grep_core::Language;
 use ast_grep_index::{
   FileCandidates, LanguageKey, NodeCandidates, RelationTraversal, compile_rule,
 };
@@ -13,12 +15,32 @@ fn matcher(source: &str) -> ast_grep_config::RuleCore {
     .expect("rule core should compile")
 }
 
+fn matcher_with_globals(source: &str, globals: &str) -> ast_grep_config::RuleCore {
+  let globals: Vec<SerializableGlobalRule<TypeScript>> =
+    from_str(globals).expect("global rules should deserialize");
+  let globals = DeserializeEnv::parse_global_utils(globals).expect("global rules should compile");
+  let serializable: SerializableRuleCore = from_str(source).expect("rule core should deserialize");
+  serializable
+    .get_matcher(DeserializeEnv::new(TypeScript).with_globals(&globals))
+    .expect("rule core should compile")
+}
+
 fn contains_required_text(candidates: &NodeCandidates) -> bool {
-  match candidates {
-    NodeCandidates::FromDocuments(documents) => match documents.as_ref() {
-      ast_grep_index::DocumentCandidates::FromFiles(files) => {
-        matches!(files.as_ref(), FileCandidates::RequiredText(text) if !text.is_empty())
+  fn files_contain_required_text(files: &FileCandidates) -> bool {
+    match files {
+      FileCandidates::RequiredText(text) => !text.is_empty(),
+      FileCandidates::Intersect(parts) | FileCandidates::Union(parts) => {
+        parts.iter().any(files_contain_required_text)
       }
+      _ => false,
+    }
+  }
+  match candidates {
+    NodeCandidates::RequiredText(text) | NodeCandidates::RequiredSyntaxText(text) => {
+      !text.is_empty()
+    }
+    NodeCandidates::FromDocuments(documents) => match documents.as_ref() {
+      ast_grep_index::DocumentCandidates::FromFiles(files) => files_contain_required_text(files),
       _ => false,
     },
     NodeCandidates::Intersect(inner) | NodeCandidates::Union(inner) => {
@@ -63,11 +85,15 @@ fn ast_patterns_do_not_claim_ignored_anonymous_text_as_required() {
 }
 
 #[test]
-fn regex_without_a_proven_literal_and_root_constraints_widen() {
+fn regex_alternatives_compile_to_sound_text_unions_and_constraints_stay_exact() {
   let regex = matcher("rule: { regex: 'foo|bar' }");
-  assert!(matches!(
-    compile_rule(LanguageKey::new("typescript"), &regex).candidates(),
-    NodeCandidates::Unknown
+  assert!(contains_required_text(
+    compile_rule(LanguageKey::new("typescript"), &regex).candidates()
+  ));
+
+  let optional = matcher("rule: { regex: '(foo)?' }");
+  assert!(!contains_required_text(
+    compile_rule(LanguageKey::new("typescript"), &optional).candidates()
   ));
 
   let constrained_root =
@@ -84,13 +110,13 @@ fn utility_references_expand_before_candidate_compilation() {
   );
   let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
 
-  assert!(matches!(plan.candidates(), NodeCandidates::Kind(_)));
+  assert!(matches!(plan.candidates(), NodeCandidates::Intersect(_)));
   let inspection = verifier.inspect();
   assert!(
     matches!(
       inspection.rule(),
       RuleInspection::All(rules)
-        if matches!(rules.as_slice(), [RuleInspection::Kind { .. }, RuleInspection::Regex])
+        if matches!(rules.as_slice(), [RuleInspection::Kind { .. }, RuleInspection::Regex { .. }])
     ),
     "unexpected utility inspection: {:?}",
     inspection.rule()
@@ -135,10 +161,14 @@ fn normalized_inspection_preserves_rule_families_without_matcher_access() {
 
 #[test]
 fn relations_preserve_safe_traversal_for_every_stop_by_shape() {
+  let statement_block = TypeScript.kind_to_id("statement_block");
   let cases = [
     ("neighbor", RelationTraversal::Neighbor),
     ("end", RelationTraversal::Unbounded),
-    ("{ kind: statement_block }", RelationTraversal::Unbounded),
+    (
+      "{ kind: statement_block }",
+      RelationTraversal::UntilKind(statement_block),
+    ),
   ];
   for relation in ["inside", "has", "precedes", "follows"] {
     for (stop_by, expected) in &cases {
@@ -174,11 +204,32 @@ fn field_constrained_relations_preserve_the_resolved_field_id() {
 }
 
 #[test]
-fn negative_rules_never_narrow_but_positive_all_members_still_can() {
+fn exact_negated_inside_rule_compiles_to_posting_exclusion() {
+  let verifier =
+    matcher("rule:\n  kind: identifier\n  not:\n    inside:\n      kind: lexical_declaration");
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let NodeCandidates::Intersect(parts) = plan.candidates() else {
+    panic!("root kind and exact exclusion should intersect");
+  };
+
+  assert!(parts.iter().any(|part| matches!(
+    part,
+    NodeCandidates::ExcludeExact(inner)
+      if matches!(inner.as_ref(), NodeCandidates::Inside {
+        outer,
+        traversal: RelationTraversal::Neighbor,
+        field_id: None,
+      } if matches!(outer.as_ref(), NodeCandidates::Kind(_)))
+  )));
+}
+
+#[test]
+fn only_proven_exact_negative_rules_narrow_candidates() {
   let only_not = matcher("rule: { not: { kind: identifier } }");
   assert!(matches!(
     compile_rule(LanguageKey::new("typescript"), &only_not).candidates(),
-    NodeCandidates::All
+    NodeCandidates::ExcludeExact(inner)
+      if matches!(inner.as_ref(), NodeCandidates::Kind(_))
   ));
 
   let positive_and_negative =
@@ -223,7 +274,7 @@ fn range_and_nth_child_keep_typed_node_predicates() {
 }
 
 #[test]
-fn any_uses_union_and_an_uninspectable_branch_widens_it() {
+fn any_uses_union_for_kinds_and_regex_text_alternatives() {
   let selective = matcher("rule:\n  any:\n    - { kind: identifier }\n    - { kind: string }");
   assert!(matches!(
     compile_rule(LanguageKey::new("typescript"), &selective).candidates(),
@@ -233,6 +284,52 @@ fn any_uses_union_and_an_uninspectable_branch_widens_it() {
   let widened = matcher("rule:\n  any:\n    - { kind: identifier }\n    - { regex: 'foo|bar' }");
   assert!(matches!(
     compile_rule(LanguageKey::new("typescript"), &widened).candidates(),
-    NodeCandidates::Unknown
+    NodeCandidates::Union(_)
   ));
+}
+
+#[test]
+fn repeated_metavariable_captures_compile_to_a_same_text_kind_join() {
+  let verifier = matcher(
+    "rule:\n  kind: identifier\n  pattern: $MOD\n  inside:\n    stopBy: end\n    kind: program\n    has:\n      kind: import_statement\n      has:\n        stopBy: end\n        kind: import_specifier\n        pattern: $MOD",
+  );
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  assert_eq!(plan.text_joins().len(), 1);
+  assert_ne!(
+    plan.text_joins()[0].root_kind,
+    plan.text_joins()[0].related_kind
+  );
+}
+
+#[test]
+fn mutually_exclusive_capture_branches_do_not_compile_a_text_join() {
+  let verifier = matcher(
+    "rule:\n  kind: identifier\n  any:\n    - { pattern: $A }\n    - has:\n        kind: string\n        pattern: $A",
+  );
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  assert!(plan.text_joins().is_empty());
+}
+
+#[test]
+fn isolated_stop_rule_captures_do_not_compile_a_text_join() {
+  let verifier = matcher(
+    "rule:\n  kind: identifier\n  pattern: $A\n  inside:\n    kind: function_declaration\n    stopBy:\n      kind: string\n      pattern: $A",
+  );
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  assert!(plan.text_joins().is_empty());
+}
+
+#[test]
+fn global_utility_relations_remain_on_the_exact_verifier_path() {
+  let verifier = matcher_with_globals(
+    "rule: { matches: global-relation }",
+    "- id: global-relation\n  language: TypeScript\n  rule:\n    kind: identifier\n    inside: { kind: function_declaration }",
+  );
+  let plan = compile_rule(LanguageKey::new("typescript"), &verifier);
+
+  assert!(matches!(plan.candidates(), NodeCandidates::Intersect(_)));
+  assert!(plan.exact_candidates().is_none());
 }

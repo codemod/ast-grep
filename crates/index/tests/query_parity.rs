@@ -1,18 +1,20 @@
-use ast_grep_config::{DeserializeEnv, SerializableRuleCore, from_str};
+use ast_grep_config::{DeserializeEnv, SerializableGlobalRule, SerializableRuleCore, from_str};
 use ast_grep_core::matcher::MatcherExt;
 use ast_grep_core::meta_var::MetaVariable;
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_index::{
-  CompletionStatus, ContentHash, DocumentOrdinal, FileKey, FileOrdinal, FileScope, FileSet,
-  IndexedDoc, LanguageKey, LimitKind, ParseIdentity, ProjectionBuilder, RepositoryId,
+  CompletionStatus, DocumentOrdinal, FileKey, FileOrdinal, FileScope, FileSet, IndexedDoc,
+  LanguageKey, LimitKind, ParseIdentity, ProjectionBuilder, ProjectionRouteBuilder, RepositoryId,
   SearchExecutor, SearchLimits, SearchRequest, SnapshotId, SnapshotStore, compile_rule,
+  content_hash,
 };
 use ast_grep_language::TypeScript;
 use std::collections::BTreeSet;
 
-const SOURCES: [&str; 2] = [
+const SOURCES: [&str; 3] = [
   "const foo = 1; const bar = 2;",
-  "function foo() { const inner = 3; return inner; }",
+  "function foo() { const TODO123 = 3; return TODO123; }",
+  "function gated() { direct(); if (flag) { hidden(); } }",
 ];
 
 fn identity() -> ParseIdentity {
@@ -26,7 +28,22 @@ fn rule(source: &str) -> ast_grep_config::RuleCore {
     .unwrap()
 }
 
+fn rule_with_globals(source: &str, globals: &str) -> ast_grep_config::RuleCore {
+  let globals: Vec<SerializableGlobalRule<TypeScript>> = from_str(globals).unwrap();
+  let globals = DeserializeEnv::parse_global_utils(globals).unwrap();
+  let serializable: SerializableRuleCore = from_str(source).unwrap();
+  serializable
+    .get_matcher(DeserializeEnv::new(TypeScript).with_globals(&globals))
+    .unwrap()
+}
+
 fn snapshot(with_projection: bool) -> (tempfile::TempDir, ast_grep_index::SnapshotReader) {
+  snapshot_with_projection_shard_size(with_projection.then_some(SOURCES.len()))
+}
+
+fn snapshot_with_projection_shard_size(
+  shard_size: Option<usize>,
+) -> (tempfile::TempDir, ast_grep_index::SnapshotReader) {
   let directory = tempfile::tempdir().unwrap();
   let store = SnapshotStore::open(directory.path(), RepositoryId::new(7)).unwrap();
   let documents: Vec<_> = SOURCES
@@ -38,34 +55,342 @@ fn snapshot(with_projection: bool) -> (tempfile::TempDir, ast_grep_index::Snapsh
     .collect();
   let mut writer = store.begin_snapshot(SnapshotId::new(1)).unwrap();
   for (index, document) in documents.iter().enumerate() {
-    writer
-      .add_file(
-        FileOrdinal::new(index as u32),
-        FileKey::new(100 + index as u128),
-        LanguageKey::new("typescript"),
-        ContentHash::new([index as u8 + 1; 32]),
-        [(DocumentOrdinal::new(0), document.encode())],
-      )
-      .unwrap();
+    if shard_size.is_some() {
+      writer
+        .add_projection_native_file(
+          FileOrdinal::new(index as u32),
+          FileKey::new(100 + index as u128),
+          LanguageKey::new("typescript"),
+          content_hash(document.shared_source().as_str()),
+          &document.shared_source(),
+          [(DocumentOrdinal::new(0), LanguageKey::new("typescript"))],
+        )
+        .unwrap();
+    } else {
+      writer
+        .add_file(
+          FileOrdinal::new(index as u32),
+          FileKey::new(100 + index as u128),
+          LanguageKey::new("typescript"),
+          content_hash(document.shared_source().as_str()),
+          [(DocumentOrdinal::new(0), document.encode())],
+        )
+        .unwrap();
+    }
   }
-  if with_projection {
+  if let Some(shard_size) = shard_size {
+    let mut route = ProjectionRouteBuilder::new(
+      writer.snapshot_id(),
+      writer.generation(),
+      LanguageKey::new("typescript"),
+    );
+    for (shard_index, shard) in documents.chunks(shard_size).enumerate() {
+      let first = shard_index * shard_size;
+      let mut projection = ProjectionBuilder::new(
+        writer.snapshot_id(),
+        writer.generation(),
+        LanguageKey::new("typescript"),
+      );
+      for (offset, document) in shard.iter().enumerate() {
+        let index = first + offset;
+        projection.add_file_source(FileOrdinal::new(index as u32), &document.shared_source());
+        projection
+          .add_document(FileOrdinal::new(index as u32), document)
+          .unwrap();
+      }
+      let projection = projection.finish().unwrap();
+      route.add_shard(&projection).unwrap();
+      writer.add_projection(&projection).unwrap();
+    }
+    writer.add_projection_route(&route.finish()).unwrap();
+  }
+  let reader = writer.publish().unwrap();
+  (directory, reader)
+}
+
+#[test]
+fn independently_addressed_projection_shards_preserve_exact_results() {
+  let verifier = rule("rule: { kind: identifier }");
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot_with_projection_shard_size(Some(1));
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+  let mut matches = Vec::new();
+
+  let report = executor.execute(&candidate, &request, |item| matches.push(item.unwrap()));
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(indexed_shapes(&matches), oracle(&verifier));
+  assert_eq!(report.completion().metrics().documents_examined, 0);
+}
+
+#[test]
+fn kind_only_queries_do_not_read_text_projection_blocks() {
+  let (_directory, reader) = snapshot(true);
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+
+  let kind_rule = rule("rule: { kind: identifier }");
+  let kind_plan = compile_rule(LanguageKey::new("typescript"), &kind_rule);
+  let kind_executor = SearchExecutor::new(reader.clone(), TypeScript, identity());
+  let kind_report = kind_executor.execute(&kind_plan, &request, |_| {});
+
+  let text_rule = rule("rule: { kind: identifier, regex: 'TODO123' }");
+  let text_plan = compile_rule(LanguageKey::new("typescript"), &text_rule);
+  let text_executor = SearchExecutor::new(reader, TypeScript, identity());
+  let text_report = text_executor.execute(&text_plan, &request, |_| {});
+
+  assert!(kind_report.completion().is_exhaustive());
+  assert!(text_report.completion().is_exhaustive());
+  assert!(
+    kind_report
+      .completion()
+      .metrics()
+      .projection_graph_bytes_touched
+      > 0
+  );
+  assert_eq!(
+    kind_report
+      .completion()
+      .metrics()
+      .projection_text_bytes_touched,
+    0
+  );
+  assert!(
+    text_report
+      .completion()
+      .metrics()
+      .projection_graph_bytes_touched
+      > 0
+  );
+  assert!(
+    text_report
+      .completion()
+      .metrics()
+      .projection_text_bytes_touched
+      > 0
+  );
+}
+
+#[test]
+fn same_file_document_shards_keep_injected_identities_distinct() {
+  let directory = tempfile::tempdir().unwrap();
+  let store = SnapshotStore::open(directory.path(), RepositoryId::new(7)).unwrap();
+  let source = "const shared = 1;";
+  let parsed = TypeScript.ast_grep(source);
+  let documents: Vec<_> = [0, 1]
+    .into_iter()
+    .map(|ordinal| {
+      IndexedDoc::from_tree(
+        parsed.root().get_doc(),
+        DocumentOrdinal::new(ordinal),
+        identity(),
+      )
+      .unwrap()
+    })
+    .collect();
+  let mut writer = store.begin_snapshot(SnapshotId::new(1)).unwrap();
+  writer
+    .add_projection_native_file(
+      FileOrdinal::new(0),
+      FileKey::new(100),
+      LanguageKey::new("typescript"),
+      content_hash(source),
+      source,
+      [
+        (DocumentOrdinal::new(0), LanguageKey::new("typescript")),
+        (DocumentOrdinal::new(1), LanguageKey::new("typescript")),
+      ],
+    )
+    .unwrap();
+  let mut route = ProjectionRouteBuilder::new(
+    writer.snapshot_id(),
+    writer.generation(),
+    LanguageKey::new("typescript"),
+  );
+  for document in &documents {
     let mut projection = ProjectionBuilder::new(
       writer.snapshot_id(),
       writer.generation(),
       LanguageKey::new("typescript"),
     );
-    for (index, document) in documents.iter().enumerate() {
-      projection.add_file_source(FileOrdinal::new(index as u32), &document.shared_source());
-      projection
-        .add_document(FileOrdinal::new(index as u32), document)
-        .unwrap();
-    }
-    writer
-      .add_projection(&projection.finish().unwrap())
+    projection.add_file_source(FileOrdinal::new(0), source);
+    projection
+      .add_document(FileOrdinal::new(0), document)
       .unwrap();
+    let projection = projection.finish().unwrap();
+    route.add_shard(&projection).unwrap();
+    writer.add_projection(&projection).unwrap();
   }
+  writer.add_projection_route(&route.finish()).unwrap();
   let reader = writer.publish().unwrap();
-  (directory, reader)
+
+  let verifier = rule("rule: { kind: identifier }");
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+  let mut documents_seen = BTreeSet::new();
+  let report = executor.execute(&candidate, &request, |item| {
+    documents_seen.insert(item.unwrap().coordinates().document_ordinal());
+  });
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(
+    documents_seen,
+    [DocumentOrdinal::new(0), DocumentOrdinal::new(1)]
+      .into_iter()
+      .collect()
+  );
+}
+
+#[test]
+fn global_term_router_skips_shards_that_cannot_contain_required_text() {
+  let verifier = rule("rule: { regex: 'bar' }");
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot_with_projection_shard_size(Some(1));
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+
+  let report = executor.execute(&candidate, &request, |_| {});
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(report.completion().metrics().files_examined, 1);
+  assert_eq!(
+    report.completion().metrics().catalog_documents_consulted,
+    1,
+    "selective routing must consult metadata only for candidate documents"
+  );
+  assert_eq!(report.plan().estimated_files(), 1);
+  assert!(report.completion().metrics().candidates_examined < 10);
+}
+
+#[test]
+fn projection_route_rejects_projection_shards_in_a_divergent_order() {
+  let directory = tempfile::tempdir().unwrap();
+  let store = SnapshotStore::open(directory.path(), RepositoryId::new(7)).unwrap();
+  let documents: Vec<_> = SOURCES[..2]
+    .iter()
+    .map(|source| {
+      let parsed = TypeScript.ast_grep(source);
+      IndexedDoc::from_tree(parsed.root().get_doc(), DocumentOrdinal::new(0), identity()).unwrap()
+    })
+    .collect();
+  let mut writer = store.begin_snapshot(SnapshotId::new(1)).unwrap();
+  let mut projections = Vec::new();
+  for (index, document) in documents.iter().enumerate() {
+    writer
+      .add_projection_native_file(
+        FileOrdinal::new(index as u32),
+        FileKey::new(100 + index as u128),
+        LanguageKey::new("typescript"),
+        content_hash(document.shared_source().as_str()),
+        &document.shared_source(),
+        [(DocumentOrdinal::new(0), LanguageKey::new("typescript"))],
+      )
+      .unwrap();
+    let mut projection = ProjectionBuilder::new(
+      writer.snapshot_id(),
+      writer.generation(),
+      LanguageKey::new("typescript"),
+    );
+    projection.add_file_source(FileOrdinal::new(index as u32), &document.shared_source());
+    projection
+      .add_document(FileOrdinal::new(index as u32), document)
+      .unwrap();
+    projections.push(projection.finish().unwrap());
+  }
+  for projection in &projections {
+    writer.add_projection(projection).unwrap();
+  }
+  let mut route = ProjectionRouteBuilder::new(
+    writer.snapshot_id(),
+    writer.generation(),
+    LanguageKey::new("typescript"),
+  );
+  route.add_shard(&projections[1]).unwrap();
+  route.add_shard(&projections[0]).unwrap();
+
+  assert!(matches!(
+    writer.add_projection_route(&route.finish()),
+    Err(ast_grep_index::StorageError::InvalidManifest(
+      "projection route shard order differs from stored projections"
+    ))
+  ));
+}
+
+#[test]
+fn global_term_router_preserves_identifier_substring_matches() {
+  let verifier = rule("rule: { regex: 'TODO' }");
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot_with_projection_shard_size(Some(1));
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+  let mut matches = Vec::new();
+
+  let report = executor.execute(&candidate, &request, |item| matches.push(item.unwrap()));
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(indexed_shapes(&matches), oracle(&verifier));
+  assert_eq!(report.completion().metrics().files_examined, 1);
+}
+
+#[test]
+fn exact_kind_stop_barrier_candidates_preserve_query_parity() {
+  let verifier = rule(
+    "rule:\n  kind: identifier\n  inside:\n    kind: function_declaration\n    stopBy: { kind: if_statement }",
+  );
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot_with_projection_shard_size(Some(1));
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+  let mut matches = Vec::new();
+
+  let report = executor.execute(&candidate, &request, |item| matches.push(item.unwrap()));
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(indexed_shapes(&matches), oracle(&verifier));
+  assert!(matches.iter().all(|item| {
+    let coordinates = item.coordinates();
+    let range = coordinates.byte_range();
+    let text = &SOURCES[coordinates.file_ordinal().get() as usize]
+      [range.start() as usize..range.end() as usize];
+    text != "flag" && text != "hidden"
+  }));
 }
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -189,6 +514,7 @@ fn projected_and_canonical_fallback_search_return_the_same_exact_results() {
   let verifier = rule("rule: { pattern: 'const $A = $B' }");
   let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
   let mut results = Vec::new();
+  let mut metrics = Vec::new();
 
   for projected in [false, true] {
     let (_directory, reader) = snapshot(projected);
@@ -206,10 +532,15 @@ fn projected_and_canonical_fallback_search_return_the_same_exact_results() {
     assert_eq!(report.completion().status(), &CompletionStatus::Exhaustive);
     assert_eq!(report.completion().metrics().matches_emitted, 3);
     assert!(!report.plan().steps().is_empty());
+    metrics.push(report.completion().metrics().clone());
     results.push(matches);
   }
   assert_eq!(results[0], results[1]);
   assert_eq!(results[0][0].captures()[0].name(), "A");
+  assert!(metrics[0].canonical_cst_bytes_touched > 0);
+  assert_eq!(metrics[0].source_bytes_touched, 0);
+  assert_eq!(metrics[1].canonical_cst_bytes_touched, 0);
+  assert!(metrics[1].source_bytes_touched > 0);
 }
 
 #[test]
@@ -278,6 +609,56 @@ fn projected_candidates_preserve_full_rule_core_match_parity() {
       "rule: {source}"
     );
   }
+}
+
+#[test]
+fn alternative_capture_branches_preserve_tree_sitter_match_parity() {
+  let verifier = rule(
+    "rule:\n  kind: identifier\n  any:\n    - { pattern: $A }\n    - has:\n        kind: string\n        pattern: $A",
+  );
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot(true);
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+  let mut matches = Vec::new();
+
+  let report = executor.execute(&candidate, &request, |item| matches.push(item.unwrap()));
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(indexed_shapes(&matches), oracle(&verifier));
+}
+
+#[test]
+fn global_utility_relation_uses_verifier_without_exporting_private_labels_or_captures() {
+  let verifier = rule_with_globals(
+    "rule: { matches: global-relation }",
+    "- id: global-relation\n  language: TypeScript\n  rule:\n    kind: identifier\n    inside: { kind: function_declaration }",
+  );
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot(true);
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap();
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+  let mut matches = Vec::new();
+
+  let report = executor.execute(&candidate, &request, |item| matches.push(item.unwrap()));
+
+  assert!(report.completion().is_exhaustive());
+  assert_eq!(indexed_shapes(&matches), oracle(&verifier));
+  assert!(matches.iter().all(|matched| matched.labels().is_empty()));
+  assert!(matches.iter().all(|matched| matched.captures().is_empty()));
+  assert!(report.completion().metrics().source_bytes_touched > 0);
 }
 
 #[test]
@@ -420,4 +801,33 @@ fn every_work_limit_has_an_explicit_non_exhaustive_terminal_state() {
       &CompletionStatus::Limited(expected)
     );
   }
+}
+
+#[test]
+fn zero_shard_route_still_enforces_the_bytes_touched_limit() {
+  let verifier = rule("rule: { regex: 'not-present-in-any-projection-shard' }");
+  let candidate = compile_rule(LanguageKey::new("typescript"), &verifier);
+  let (_directory, reader) = snapshot_with_projection_shard_size(Some(1));
+  let snapshot = reader.snapshot();
+  let request = SearchRequest::new(
+    &snapshot,
+    LanguageKey::new("typescript"),
+    FileScope::all(&snapshot),
+  )
+  .unwrap()
+  .with_limits(SearchLimits {
+    max_bytes_touched: Some(0),
+    ..SearchLimits::unlimited()
+  });
+  let executor = SearchExecutor::new(reader, TypeScript, identity());
+
+  let report = executor.execute(&candidate, &request, |_| panic!("must not emit"));
+
+  assert_eq!(
+    report.completion().status(),
+    &CompletionStatus::Limited(LimitKind::BytesTouched)
+  );
+  assert!(!report.completion().is_exhaustive());
+  assert!(report.completion().metrics().bytes_touched > 0);
+  assert_eq!(report.plan().estimated_files(), 0);
 }
