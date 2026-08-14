@@ -284,10 +284,20 @@ fn only_proven_exact_negative_rules_narrow_candidates() {
 
   let positive_and_negative =
     matcher("rule:\n  all:\n    - { kind: identifier }\n    - { not: { regex: '^_' } }");
-  assert!(matches!(
-    compile_rule(LanguageKey::new("typescript"), &positive_and_negative).candidates(),
-    NodeCandidates::Kind(_)
-  ));
+  let plan = compile_rule(LanguageKey::new("typescript"), &positive_and_negative);
+  let NodeCandidates::Intersect(parts) = plan.candidates() else {
+    panic!("unknown negation should stay observable without narrowing");
+  };
+  assert!(
+    parts
+      .iter()
+      .any(|part| matches!(part, NodeCandidates::Kind(_)))
+  );
+  assert!(parts.iter().any(|part| matches!(
+    part,
+    NodeCandidates::ExcludeUnknown(inner)
+      if matches!(inner.as_ref(), NodeCandidates::RequiredText(text) if text == "_")
+  )));
 }
 
 #[test]

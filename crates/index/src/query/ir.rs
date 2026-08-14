@@ -112,6 +112,12 @@ pub enum NodeCandidates {
   Union(Vec<NodeCandidates>),
   /// Complement of a predicate proven exact by the compiler.
   ExcludeExact(Box<NodeCandidates>),
+  /// A negative predicate that the index cannot prove exactly.
+  ///
+  /// This evaluates to the complete node universe. Keeping the inner
+  /// conservative expression makes the lost pruning opportunity observable
+  /// without risking false negatives.
+  ExcludeUnknown(Box<NodeCandidates>),
 }
 
 /// Safe relation traversal used during candidate expansion.
@@ -242,8 +248,53 @@ impl NodeCandidates {
       Self::Intersect(parts) | Self::Union(parts) => {
         parts.iter().any(Self::requires_text_projection)
       }
-      Self::ExcludeExact(inner) => inner.requires_text_projection(),
+      Self::ExcludeExact(inner) | Self::ExcludeUnknown(inner) => inner.requires_text_projection(),
       Self::All | Self::None | Self::Unknown | Self::Kind(_) | Self::Range(_) => false,
+    }
+  }
+
+  pub(crate) fn contains_negation(&self) -> bool {
+    match self {
+      Self::ExcludeExact(_) | Self::ExcludeUnknown(_) => true,
+      Self::FromDocuments(_) => false,
+      Self::NthChild { of_rule, .. } => of_rule.as_deref().is_some_and(Self::contains_negation),
+      Self::Inside { outer, .. } => outer.contains_negation(),
+      Self::Has { inner, .. } => inner.contains_negation(),
+      Self::Precedes { later, .. } => later.contains_negation(),
+      Self::Follows { former, .. } => former.contains_negation(),
+      Self::Intersect(parts) | Self::Union(parts) => parts.iter().any(Self::contains_negation),
+      Self::All
+      | Self::None
+      | Self::Unknown
+      | Self::Kind(_)
+      | Self::RequiredText(_)
+      | Self::RequiredSyntaxText(_)
+      | Self::Range(_) => false,
+    }
+  }
+
+  pub(crate) fn contains_unknown_negation(&self) -> bool {
+    match self {
+      Self::ExcludeUnknown(_) => true,
+      Self::ExcludeExact(inner) => inner.contains_unknown_negation(),
+      Self::FromDocuments(_) => false,
+      Self::NthChild { of_rule, .. } => of_rule
+        .as_deref()
+        .is_some_and(Self::contains_unknown_negation),
+      Self::Inside { outer, .. } => outer.contains_unknown_negation(),
+      Self::Has { inner, .. } => inner.contains_unknown_negation(),
+      Self::Precedes { later, .. } => later.contains_unknown_negation(),
+      Self::Follows { former, .. } => former.contains_unknown_negation(),
+      Self::Intersect(parts) | Self::Union(parts) => {
+        parts.iter().any(Self::contains_unknown_negation)
+      }
+      Self::All
+      | Self::None
+      | Self::Unknown
+      | Self::Kind(_)
+      | Self::RequiredText(_)
+      | Self::RequiredSyntaxText(_)
+      | Self::Range(_) => false,
     }
   }
 }

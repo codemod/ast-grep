@@ -197,7 +197,7 @@ fn compile_inspection(inspection: &RuleInspection) -> NodeCandidates {
     RuleInspection::Any(rules) => union(rules.iter().map(compile_inspection).collect()),
     RuleInspection::Not(inner) => compile_exact(inner)
       .map(|exact| NodeCandidates::ExcludeExact(Box::new(exact)))
-      .unwrap_or(NodeCandidates::All),
+      .unwrap_or_else(|| NodeCandidates::ExcludeUnknown(Box::new(compile_inspection(inner)))),
     RuleInspection::GlobalUtility(inner) => compile_inspection(inner),
     _ => NodeCandidates::Unknown,
   }

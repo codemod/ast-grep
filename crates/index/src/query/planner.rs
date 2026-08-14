@@ -5,13 +5,22 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProjectionPlanningMetrics {
+  pub node_universe: u64,
+  pub candidate_nodes: u64,
+  pub negative_relation_input_nodes: u64,
+  pub negative_relation_output_nodes: u64,
+  pub negative_relation_unknown_nodes: u64,
+}
+
 pub(crate) fn plan_projection(
   language: crate::LanguageKey,
   candidates: &NodeCandidates,
   projection: &ProjectionIndex,
   scope: &FileScope,
   snapshot: &Snapshot,
-) -> Result<(NodePosting, SearchPlan), ProjectionError> {
+) -> Result<(NodePosting, SearchPlan, ProjectionPlanningMetrics), ProjectionError> {
   let mut evaluated = top_level_parts(candidates)
     .into_iter()
     .map(|part| {
@@ -35,13 +44,28 @@ pub(crate) fn plan_projection(
     .validate(snapshot)
     .map_err(|_| ProjectionError::DomainMismatch)?;
   let posting = projection.filter_nodes_by_scope(posting, scope)?;
+  let universe = projection.filter_nodes_by_scope(projection.all_nodes(), scope)?;
+  let mut metrics = ProjectionPlanningMetrics {
+    node_universe: universe.len() as u64,
+    candidate_nodes: posting.len() as u64,
+    ..ProjectionPlanningMetrics::default()
+  };
+  if candidates.contains_negation() {
+    let without_negation = projection.candidate_nodes_ignoring_negation(candidates)?;
+    let without_negation = projection.filter_nodes_by_scope(without_negation, scope)?;
+    metrics.negative_relation_input_nodes = without_negation.len() as u64;
+    metrics.negative_relation_output_nodes = posting.len() as u64;
+    if candidates.contains_unknown_negation() {
+      metrics.negative_relation_unknown_nodes = posting.len() as u64;
+    }
+  }
   let files: BTreeSet<_> = posting.iter().map(|coordinate| coordinate.file()).collect();
   let steps = evaluated
     .into_iter()
     .map(|(kind, posting)| PlanStep::new(CandidateDomain::Nodes, kind, posting.len() as u64))
     .collect();
   let plan = SearchPlan::new(language, files.len() as u64, posting.len() as u64, steps);
-  Ok((posting, plan))
+  Ok((posting, plan, metrics))
 }
 
 pub(crate) fn canonical_plan(language: crate::LanguageKey, files: u64) -> SearchPlan {
@@ -77,7 +101,8 @@ fn projection_kind(candidates: &NodeCandidates) -> ProjectionKind {
     | NodeCandidates::Has { .. }
     | NodeCandidates::Precedes { .. }
     | NodeCandidates::Follows { .. }
-    | NodeCandidates::ExcludeExact(_) => ProjectionKind::Structure,
+    | NodeCandidates::ExcludeExact(_)
+    | NodeCandidates::ExcludeUnknown(_) => ProjectionKind::Structure,
     NodeCandidates::Intersect(parts) | NodeCandidates::Union(parts)
       if parts.iter().any(is_structural) =>
     {
@@ -95,6 +120,7 @@ fn is_structural(candidate: &NodeCandidates) -> bool {
       | NodeCandidates::Precedes { .. }
       | NodeCandidates::Follows { .. }
       | NodeCandidates::ExcludeExact(_)
+      | NodeCandidates::ExcludeUnknown(_)
   )
 }
 

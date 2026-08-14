@@ -797,7 +797,7 @@ impl ProjectionRouteIndex {
         parts.iter().map(|part| self.route_nodes(part)),
       ),
       NodeCandidates::Union(parts) => route_union(parts.iter().map(|part| self.route_nodes(part))),
-      NodeCandidates::ExcludeExact(_) => self.all_shards(),
+      NodeCandidates::ExcludeExact(_) | NodeCandidates::ExcludeUnknown(_) => self.all_shards(),
       NodeCandidates::All
       | NodeCandidates::Unknown
       | NodeCandidates::Range(_)
@@ -2813,6 +2813,59 @@ impl ProjectionIndex {
         let excluded = self.candidate_nodes(exact)?;
         self.all_nodes().difference(&excluded)
       }
+      NodeCandidates::ExcludeUnknown(_) => Ok(self.all_nodes()),
+    }
+  }
+
+  pub(crate) fn candidate_nodes_ignoring_negation(
+    &self,
+    candidates: &NodeCandidates,
+  ) -> Result<NodePosting, ProjectionError> {
+    match candidates {
+      NodeCandidates::ExcludeExact(_) | NodeCandidates::ExcludeUnknown(_) => Ok(self.all_nodes()),
+      NodeCandidates::Inside {
+        outer, traversal, ..
+      } => self.descendants(
+        &self.candidate_nodes_ignoring_negation(outer)?,
+        (*traversal).into(),
+      ),
+      NodeCandidates::Has {
+        inner, traversal, ..
+      } => self.ancestors(
+        &self.candidate_nodes_ignoring_negation(inner)?,
+        (*traversal).into(),
+      ),
+      NodeCandidates::Precedes { later, traversal } => self.preceding_siblings(
+        &self.candidate_nodes_ignoring_negation(later)?,
+        (*traversal).into(),
+      ),
+      NodeCandidates::Follows { former, traversal } => self.following_siblings(
+        &self.candidate_nodes_ignoring_negation(former)?,
+        (*traversal).into(),
+      ),
+      NodeCandidates::Intersect(parts) => {
+        let mut postings = parts
+          .iter()
+          .map(|part| self.candidate_nodes_ignoring_negation(part))
+          .collect::<Result<Vec<_>, _>>()?;
+        postings.sort_by_key(NodePosting::len);
+        let mut result = self.all_nodes();
+        for posting in postings {
+          result = result.intersection(&posting)?;
+          if result.is_empty() {
+            break;
+          }
+        }
+        Ok(result)
+      }
+      NodeCandidates::Union(parts) => {
+        let mut result = NodePosting(PostingSet::empty(Arc::clone(&self.node_universe)));
+        for part in parts {
+          result = result.union(&self.candidate_nodes_ignoring_negation(part)?)?;
+        }
+        Ok(result)
+      }
+      _ => self.candidate_nodes(candidates),
     }
   }
 

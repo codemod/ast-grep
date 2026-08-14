@@ -333,8 +333,43 @@ pub struct SearchMetrics {
   /// Projection shards consulted after route-level elimination.
   #[serde(default)]
   pub projection_shards_consulted: u64,
+  /// Projection shards available before route-level elimination.
+  #[serde(default)]
+  pub eligible_projection_shards: u64,
+  /// Projection shards selected by the global route.
+  #[serde(default)]
+  pub routed_projection_shards: u64,
+  /// Routed projection shards that produced at least one node candidate.
+  #[serde(default)]
+  pub projection_shards_with_candidates: u64,
+  /// Projection shards that emitted at least one exact match.
+  #[serde(default)]
+  pub projection_shards_with_matches: u64,
+  /// Nodes in the consulted, scope-filtered projection universes.
+  #[serde(default)]
+  pub projection_node_universe: u64,
+  /// Nodes produced by projection filtering before exact verification.
+  #[serde(default)]
+  pub projection_candidate_nodes: u64,
+  /// Root-domain candidates before negative relation filtering.
+  #[serde(default)]
+  pub negative_relation_input_nodes: u64,
+  /// Root-domain candidates after negative relation filtering.
+  #[serde(default)]
+  pub negative_relation_output_nodes: u64,
+  /// Negative-relation candidates that still require exact verification.
+  #[serde(default)]
+  pub negative_relation_unknown_nodes: u64,
   /// Exact matches emitted to the caller.
   pub matches_emitted: u64,
+}
+
+impl SearchMetrics {
+  /// Returns the observed fraction of verifier candidates that became matches.
+  pub fn candidate_precision(&self) -> Option<f64> {
+    (self.candidates_examined != 0)
+      .then(|| self.matches_emitted as f64 / self.candidates_examined as f64)
+  }
 }
 
 /// Limit that stopped a non-exhaustive search.
@@ -433,6 +468,51 @@ impl CompletionSummary {
     &self.metrics
   }
 
+  /// Returns the fraction of removable projection-node work eliminated by the index.
+  ///
+  /// This is available only for exhaustive searches because a limited page does
+  /// not know the complete exact-match count.
+  pub fn node_pruning_efficiency(&self) -> Option<f64> {
+    self.is_exhaustive().then(|| {
+      pruning_efficiency(
+        self.metrics.projection_node_universe,
+        self.metrics.projection_candidate_nodes,
+        self.metrics.matches_emitted,
+      )
+    })
+  }
+
+  /// Returns the fraction of removable shards eliminated before verification.
+  pub fn shard_pruning_efficiency(&self) -> Option<f64> {
+    self.is_exhaustive().then(|| {
+      pruning_efficiency(
+        self.metrics.eligible_projection_shards,
+        self.metrics.projection_shards_with_candidates,
+        self.metrics.projection_shards_with_matches,
+      )
+    })
+  }
+
+  /// Returns the fraction of removable root candidates eliminated by negative relations.
+  pub fn negative_relation_pruning_efficiency(&self) -> Option<f64> {
+    (self.is_exhaustive() && self.metrics.negative_relation_input_nodes != 0).then(|| {
+      pruning_efficiency(
+        self.metrics.negative_relation_input_nodes,
+        self.metrics.negative_relation_output_nodes,
+        self.metrics.matches_emitted,
+      )
+    })
+  }
+
+  /// Returns the fraction of negative-relation inputs decided by exact index proof.
+  pub fn negative_proof_coverage(&self) -> Option<f64> {
+    (self.is_exhaustive() && self.metrics.negative_relation_input_nodes != 0).then(|| {
+      1.0
+        - self.metrics.negative_relation_unknown_nodes as f64
+          / self.metrics.negative_relation_input_nodes as f64
+    })
+  }
+
   /// Returns the number of per-item or terminal errors observed.
   pub const fn error_count(&self) -> u64 {
     self.error_count
@@ -442,4 +522,12 @@ impl CompletionSummary {
   pub const fn skipped_inputs(&self) -> u64 {
     self.skipped_inputs
   }
+}
+
+fn pruning_efficiency(universe: u64, candidates: u64, matches: u64) -> f64 {
+  let removable = universe.saturating_sub(matches);
+  if removable == 0 {
+    return 1.0;
+  }
+  universe.saturating_sub(candidates) as f64 / removable as f64
 }

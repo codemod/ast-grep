@@ -1,7 +1,10 @@
 //! Index a local source tree and run ast-grep's public rule catalog against it.
 
+#![recursion_limit = "256"]
+
 use ast_grep_config::{DeserializeEnv, SerializableRuleCore, from_str};
 use ast_grep_core::Language;
+use ast_grep_core::matcher::MatcherExt;
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_index::{
   DiscoverySkip, DocumentOrdinal, FileKey, FileOrdinal, FileScope, FileSet, IndexedDoc,
@@ -67,6 +70,12 @@ struct PreparedShard {
   )>,
 }
 
+#[derive(Clone, Copy)]
+struct SearchMode {
+  exhaustive: bool,
+  verify_baseline: bool,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut arguments = env::args_os().skip(1).map(PathBuf::from);
   let source_root = arguments
@@ -106,12 +115,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let rule_filter = env::var("AST_GREP_LOCAL_RULE_FILTER")
     .ok()
     .map(|value| value.split(',').map(str::to_owned).collect::<BTreeSet<_>>());
+  let exhaustive_metrics = env::var("AST_GREP_LOCAL_EXHAUSTIVE_METRICS")
+    .ok()
+    .is_some_and(|value| value == "1");
+  let discovery_exclude = env::var_os("AST_GREP_LOCAL_DISCOVERY_EXCLUDE").map(PathBuf::from);
+  let verify_baseline = env::var("AST_GREP_LOCAL_VERIFY_BASELINE")
+    .ok()
+    .is_some_and(|value| value == "1");
+  let exhaustive_rule = env::var("AST_GREP_LOCAL_EXHAUSTIVE_RULE").ok();
 
   eprintln!("discover {}", source_root.display());
   let discovery_started = Instant::now();
   let discovered = discover_files(
     &ast_grep_index::DiscoveryOptions::new([source_root.clone()])?,
-    |path| SupportLang::from_path(path).is_some(),
+    |path| {
+      !discovery_exclude
+        .as_deref()
+        .is_some_and(|excluded| path.starts_with(excluded))
+        && SupportLang::from_path(path).is_some()
+    },
   )?;
   let discovery_ms = elapsed_ms(discovery_started);
   let source_bytes = discovered
@@ -176,6 +198,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           &discovered,
           rule,
           page_size,
+          SearchMode {
+            exhaustive: exhaustive_metrics,
+            verify_baseline,
+          },
           &source_root,
         )
       })
@@ -183,6 +209,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     samples.sort_by(|left, right| report_elapsed(left).total_cmp(&report_elapsed(right)));
     query_reports.push(samples.swap_remove(warm_samples / 2));
   }
+  let exhaustive_rule_report = exhaustive_rule.as_deref().and_then(|rule_id| {
+    let rule = catalog.iter().find(|rule| rule.id == rule_id)?;
+    let executor = executors.entry(rule.language).or_insert_with(|| {
+      SearchExecutor::new(reader.clone(), rule.language, identity(rule.language))
+    });
+    Some(search_rule(
+      &reader,
+      executor,
+      &discovered,
+      rule,
+      page_size,
+      SearchMode {
+        exhaustive: true,
+        verify_baseline: true,
+      },
+      &source_root,
+    ))
+  });
   let compiled = query_reports
     .iter()
     .filter(|report| report["compile_error"].is_null())
@@ -215,21 +259,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map(report_elapsed)
     .collect::<Vec<_>>();
   let expected_report = env::var_os("AST_GREP_LOCAL_EXPECTED_REPORT").map(PathBuf::from);
+  let measured_parity = query_reports
+    .iter()
+    .chain(exhaustive_rule_report.iter())
+    .all(|report| report["match_parity"].as_u64() == Some(1));
   let match_parity = expected_report
     .as_deref()
     .map(|path| reports_match_expected(path, &query_reports))
     .transpose()?
-    .unwrap_or(true);
+    .unwrap_or(measured_parity);
   let candidate_soundness = env::var("AST_GREP_CANDIDATE_SOUNDNESS")
     .ok()
     .and_then(|value| value.parse::<u64>().ok())
-    .unwrap_or(0);
+    .unwrap_or_else(|| {
+      u64::from((verify_baseline || exhaustive_rule_report.is_some()) && measured_parity)
+    });
+  let metric_reports = exhaustive_rule_report
+    .as_ref()
+    .map(std::slice::from_ref)
+    .unwrap_or(query_reports.as_slice());
   let report = json!({
     "source_root": source_root,
     "catalog_root": catalog_root,
     "index_root": index_root,
     "page_size": page_size,
     "warm_samples": warm_samples,
+    "exhaustive_metrics": exhaustive_metrics,
     "discovery_ms": discovery_ms,
     "build_or_open_ms": build_ms,
     "reused_index": reused_index,
@@ -258,9 +313,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     "max_query_ms": elapsed.iter().copied().fold(0.0, f64::max),
     "candidates_examined": sum_metric(&query_reports, "candidates"),
     "shards_opened": sum_metric(&query_reports, "projection_shards_consulted"),
+    "node_pruning_efficiency": rule_metric(metric_reports, "missing-component-decorator", "node_pruning_efficiency"),
+    "shard_pruning_efficiency": rule_metric(metric_reports, "missing-component-decorator", "shard_pruning_efficiency"),
+    "negative_relation_pruning_efficiency": rule_metric(metric_reports, "missing-component-decorator", "negative_relation_pruning_efficiency"),
+    "negative_proof_coverage": rule_metric(metric_reports, "missing-component-decorator", "negative_proof_coverage"),
+    "candidate_precision": rule_metric(metric_reports, "missing-component-decorator", "candidate_precision"),
+    "negative_relation_input_nodes": sum_metric(metric_reports, "negative_relation_input_nodes"),
+    "negative_relation_output_nodes": sum_metric(metric_reports, "negative_relation_output_nodes"),
+    "negative_relation_unknown_nodes": sum_metric(metric_reports, "negative_relation_unknown_nodes"),
     "bytes_touched": sum_metric(&query_reports, "bytes_touched"),
+    "canonical_cst_bytes_touched": sum_metric(&query_reports, "canonical_cst_bytes_touched"),
     "projection_graph_bytes_touched": sum_metric(&query_reports, "projection_graph_bytes_touched"),
     "projection_text_bytes_touched": sum_metric(&query_reports, "projection_text_bytes_touched"),
+    "exhaustive_rule": exhaustive_rule_report,
     "rules": query_reports,
   });
   fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
@@ -275,6 +340,7 @@ fn search_rule(
   discovered: &ast_grep_index::DiscoveryReport,
   rule: &CatalogRule,
   page_size: u64,
+  mode: SearchMode,
   source_root: &Path,
 ) -> Value {
   let verifier = match rule.core.get_matcher(DeserializeEnv::new(rule.language)) {
@@ -303,7 +369,8 @@ fn search_rule(
       );
     }
   };
-  let request = match SearchRequest::new(&snapshot, language_key(rule.language), scope) {
+  let request = match SearchRequest::new(&snapshot, language_key(rule.language), scope.clone()) {
+    Ok(request) if mode.exhaustive => request,
     Ok(request) => request.with_limits(SearchLimits {
       max_matches: Some(page_size),
       ..SearchLimits::unlimited()
@@ -320,11 +387,17 @@ fn search_rule(
   };
   let started = Instant::now();
   let mut matches = Vec::new();
+  let mut indexed_ranges = BTreeSet::new();
   let mut search_error = None;
   let search = executor.execute(&candidate, &request, |item| match item {
     Ok(found) => {
       let coordinates = found.coordinates();
       let ordinal = coordinates.file_ordinal().get() as usize;
+      indexed_ranges.insert((
+        coordinates.file_ordinal(),
+        coordinates.byte_range().start(),
+        coordinates.byte_range().end(),
+      ));
       let path = discovered.files().get(ordinal).map(|file| {
         file
           .path()
@@ -333,16 +406,26 @@ fn search_rule(
           .to_string_lossy()
           .into_owned()
       });
-      matches.push(json!({
-        "path": path,
-        "start": coordinates.byte_range().start(),
-        "end": coordinates.byte_range().end(),
-      }));
+      if matches.len() < page_size as usize {
+        matches.push(json!({
+          "path": path,
+          "start": coordinates.byte_range().start(),
+          "end": coordinates.byte_range().end(),
+        }));
+      }
     }
     Err(error) => search_error = Some(error.to_string()),
   });
   let elapsed = elapsed_ms(started);
   let metrics = search.completion().metrics();
+  let baseline_started = Instant::now();
+  let baseline_ranges = mode
+    .verify_baseline
+    .then(|| baseline_ranges(reader, discovered, rule, &verifier, &scope));
+  let baseline_ms = mode.verify_baseline.then(|| elapsed_ms(baseline_started));
+  let match_parity = baseline_ranges
+    .as_ref()
+    .is_none_or(|baseline| baseline == &indexed_ranges);
   rule_report(
     rule,
     json!({
@@ -350,17 +433,67 @@ fn search_rule(
       "search_error": search_error,
       "elapsed_ms": elapsed,
       "completion": format!("{:?}", search.completion().status()),
+      "match_parity": u64::from(match_parity),
+      "baseline_matches": baseline_ranges.as_ref().map(BTreeSet::len),
+      "baseline_ms": baseline_ms,
       "matches": metrics.matches_emitted,
       "candidates": metrics.candidates_examined,
       "files_examined": metrics.files_examined,
       "documents_examined": metrics.documents_examined,
       "bytes_touched": metrics.bytes_touched,
+      "canonical_cst_bytes_touched": metrics.canonical_cst_bytes_touched,
       "projection_graph_bytes_touched": metrics.projection_graph_bytes_touched,
       "projection_text_bytes_touched": metrics.projection_text_bytes_touched,
       "projection_shards_consulted": metrics.projection_shards_consulted,
+      "eligible_projection_shards": metrics.eligible_projection_shards,
+      "routed_projection_shards": metrics.routed_projection_shards,
+      "projection_shards_with_candidates": metrics.projection_shards_with_candidates,
+      "projection_shards_with_matches": metrics.projection_shards_with_matches,
+      "projection_node_universe": metrics.projection_node_universe,
+      "projection_candidate_nodes": metrics.projection_candidate_nodes,
+      "negative_relation_input_nodes": metrics.negative_relation_input_nodes,
+      "negative_relation_output_nodes": metrics.negative_relation_output_nodes,
+      "negative_relation_unknown_nodes": metrics.negative_relation_unknown_nodes,
+      "node_pruning_efficiency": search.completion().node_pruning_efficiency(),
+      "shard_pruning_efficiency": search.completion().shard_pruning_efficiency(),
+      "negative_relation_pruning_efficiency": search.completion().negative_relation_pruning_efficiency(),
+      "negative_proof_coverage": search.completion().negative_proof_coverage(),
+      "candidate_precision": metrics.candidate_precision(),
       "examples": matches,
     }),
   )
+}
+
+fn baseline_ranges(
+  reader: &SnapshotReader,
+  discovered: &ast_grep_index::DiscoveryReport,
+  rule: &CatalogRule,
+  verifier: &ast_grep_config::RuleCore,
+  scope: &FileScope,
+) -> BTreeSet<(FileOrdinal, u32, u32)> {
+  let snapshot = reader.snapshot();
+  let mut ranges = BTreeSet::new();
+  for (ordinal, file) in discovered.files().iter().enumerate() {
+    let ordinal = FileOrdinal::new(ordinal as u32);
+    if SupportLang::from_path(file.path()) != Some(rule.language)
+      || !scope.contains(&snapshot, ordinal).unwrap_or(false)
+    {
+      continue;
+    }
+    let ast = rule.language.ast_grep(file.source());
+    for matched in ast
+      .root()
+      .dfs()
+      .filter_map(|node| verifier.match_node(node))
+    {
+      ranges.insert((
+        ordinal,
+        matched.range().start as u32,
+        matched.range().end as u32,
+      ));
+    }
+  }
+  ranges
 }
 
 fn rule_report(rule: &CatalogRule, details: Value) -> Value {
@@ -386,6 +519,13 @@ fn sum_metric(reports: &[Value], name: &str) -> u64 {
     .iter()
     .filter_map(|report| report[name].as_u64())
     .sum()
+}
+
+fn rule_metric(reports: &[Value], id: &str, name: &str) -> Option<f64> {
+  reports
+    .iter()
+    .find(|report| report["id"].as_str() == Some(id))
+    .and_then(|report| report[name].as_f64())
 }
 
 fn percentile(samples: &[f64], quantile: f64) -> f64 {

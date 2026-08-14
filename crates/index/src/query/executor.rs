@@ -113,6 +113,8 @@ impl<L: LanguageExt> SearchExecutor<L> {
         .map(|(shard, record)| (shard as u32, record.clone()))
         .collect()
     };
+    state.metrics.eligible_projection_shards = projection_records.len() as u64;
+    state.metrics.routed_projection_shards = projection_shards.len() as u64;
     let plan = if !projection_available {
       let documents = self.reader.query_documents(request.language());
       state.metrics.catalog_documents_consulted = documents.len() as u64;
@@ -148,6 +150,7 @@ impl<L: LanguageExt> SearchExecutor<L> {
         if state.stop.is_some() {
           break;
         }
+        let matches_before_shard = state.metrics.matches_emitted;
         let text_bytes = if include_text {
           record.text_block.byte_len
         } else {
@@ -186,7 +189,7 @@ impl<L: LanguageExt> SearchExecutor<L> {
             .projection_text_bytes_touched
             .saturating_add(record.text_block.byte_len);
         }
-        let (mut posting, shard_plan) = match plan_projection(
+        let (mut posting, shard_plan, mut planning_metrics) = match plan_projection(
           request.language().clone(),
           candidate.candidates(),
           &projection,
@@ -219,6 +222,33 @@ impl<L: LanguageExt> SearchExecutor<L> {
               joined_len,
             )],
           );
+        }
+        planning_metrics.candidate_nodes = posting.len() as u64;
+        state.metrics.projection_node_universe = state
+          .metrics
+          .projection_node_universe
+          .saturating_add(planning_metrics.node_universe);
+        state.metrics.projection_candidate_nodes = state
+          .metrics
+          .projection_candidate_nodes
+          .saturating_add(planning_metrics.candidate_nodes);
+        state.metrics.negative_relation_input_nodes = state
+          .metrics
+          .negative_relation_input_nodes
+          .saturating_add(planning_metrics.negative_relation_input_nodes);
+        state.metrics.negative_relation_output_nodes = state
+          .metrics
+          .negative_relation_output_nodes
+          .saturating_add(planning_metrics.negative_relation_output_nodes);
+        state.metrics.negative_relation_unknown_nodes = state
+          .metrics
+          .negative_relation_unknown_nodes
+          .saturating_add(planning_metrics.negative_relation_unknown_nodes);
+        if !posting.is_empty() {
+          state.metrics.projection_shards_with_candidates = state
+            .metrics
+            .projection_shards_with_candidates
+            .saturating_add(1);
         }
         estimated_candidates = estimated_candidates.saturating_add(posting.len() as u64);
 
@@ -274,6 +304,12 @@ impl<L: LanguageExt> SearchExecutor<L> {
               break;
             }
           }
+          if state.metrics.matches_emitted > matches_before_shard {
+            state.metrics.projection_shards_with_matches = state
+              .metrics
+              .projection_shards_with_matches
+              .saturating_add(1);
+          }
           continue;
         }
 
@@ -309,6 +345,12 @@ impl<L: LanguageExt> SearchExecutor<L> {
           if state.stop.is_some() {
             break;
           }
+        }
+        if state.metrics.matches_emitted > matches_before_shard {
+          state.metrics.projection_shards_with_matches = state
+            .metrics
+            .projection_shards_with_matches
+            .saturating_add(1);
         }
       }
       SearchPlan::new(
