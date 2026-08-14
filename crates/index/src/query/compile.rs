@@ -247,7 +247,32 @@ fn compile_regex(source: &str) -> NodeCandidates {
   let Ok(hir) = regex_syntax::Parser::new().parse(source) else {
     return NodeCandidates::Unknown;
   };
+  if let Some(prefix) = exact_anchored_literal(&hir) {
+    return NodeCandidates::RequiredPrefix(prefix.to_owned());
+  }
   regex_nodes(&hir)
+}
+
+fn exact_anchored_literal(hir: &regex_syntax::hir::Hir) -> Option<&str> {
+  use regex_syntax::hir::{HirKind, Look};
+  let HirKind::Concat(parts) = hir.kind() else {
+    return None;
+  };
+  let [start, literal] = parts.as_slice() else {
+    return None;
+  };
+  if !matches!(start.kind(), HirKind::Look(Look::Start)) {
+    return None;
+  }
+  let HirKind::Literal(literal) = literal.kind() else {
+    return None;
+  };
+  let prefix = std::str::from_utf8(&literal.0).ok()?;
+  ((3..=128).contains(&prefix.len())
+    && prefix
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+  .then_some(prefix)
 }
 
 fn regex_nodes(hir: &regex_syntax::hir::Hir) -> NodeCandidates {
@@ -350,5 +375,20 @@ fn union(candidates: Vec<NodeCandidates>) -> NodeCandidates {
     0 => NodeCandidates::All,
     1 => widened.pop().expect("length was checked"),
     _ => NodeCandidates::Union(widened),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn extracts_only_plain_start_anchored_identifier_prefixes() {
+    let parse = |source| regex_syntax::Parser::new().parse(source).unwrap();
+
+    assert_eq!(exact_anchored_literal(&parse("^unsafe")), Some("unsafe"));
+    assert_eq!(exact_anchored_literal(&parse("unsafe")), None);
+    assert_eq!(exact_anchored_literal(&parse("^unsafe$")), None);
+    assert_eq!(exact_anchored_literal(&parse("(?m)^unsafe")), None);
   }
 }

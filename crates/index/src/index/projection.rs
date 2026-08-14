@@ -787,6 +787,7 @@ impl ProjectionRouteIndex {
         .collect(),
       NodeCandidates::RequiredText(text) => self.route_text(text),
       NodeCandidates::RequiredSyntaxText(text) => self.route_syntax_text(text),
+      NodeCandidates::RequiredPrefix(text) => self.route_text(text),
       NodeCandidates::FromDocuments(documents) => self.route_documents(documents),
       NodeCandidates::Inside { outer, .. } => self.route_nodes(outer),
       NodeCandidates::Has { inner, .. } => self.route_nodes(inner),
@@ -2469,6 +2470,65 @@ impl ProjectionIndex {
     candidates
   }
 
+  fn token_ids_starting_with(&self, required: &[u8]) -> Vec<u32> {
+    let mut candidates = self.token_ids_containing(required);
+    candidates.retain(|&token| {
+      self.payload.tokens[token as usize]
+        .token
+        .starts_with(required)
+    });
+    candidates
+  }
+
+  fn nodes_starting_with_token(&self, prefix: &[u8]) -> NodePosting {
+    let mut selected = vec![false; self.payload.nodes.len()];
+    let mut represented_leaf = vec![false; self.payload.nodes.len()];
+    for posting in &self.payload.tokens {
+      for &leaf in &posting.nodes {
+        let node = &self.payload.nodes[leaf as usize];
+        if node.end_byte - node.start_byte == posting.token.len() as u32 {
+          represented_leaf[leaf as usize] = true;
+        }
+      }
+    }
+    for token in self.token_ids_starting_with(prefix) {
+      let posting = &self.payload.tokens[token as usize];
+      for &leaf in &posting.nodes {
+        let leaf_node = &self.payload.nodes[leaf as usize];
+        if leaf_node.end_byte - leaf_node.start_byte != posting.token.len() as u32 {
+          continue;
+        }
+        let start_byte = leaf_node.start_byte;
+        let mut current = Some(leaf);
+        while let Some(rank) = current {
+          let node = &self.payload.nodes[rank as usize];
+          if node.start_byte != start_byte {
+            break;
+          }
+          selected[rank as usize] = true;
+          current = node.parent;
+        }
+      }
+    }
+    for (leaf, represented) in represented_leaf.into_iter().enumerate() {
+      let leaf = leaf as u32;
+      if represented || self.payload.nodes[leaf as usize].subtree_end != leaf + 1 {
+        continue;
+      }
+      let start_byte = self.payload.nodes[leaf as usize].start_byte;
+      let mut current = Some(leaf);
+      while let Some(rank) = current {
+        let node = &self.payload.nodes[rank as usize];
+        if node.start_byte != start_byte {
+          break;
+        }
+        selected[rank as usize] = true;
+        current = node.parent;
+      }
+    }
+    self.node_posting_from_selection(selected)
+  }
+
   fn node_posting_from_selection(&self, selected: Vec<bool>) -> NodePosting {
     let ranks = selected
       .into_iter()
@@ -2770,6 +2830,9 @@ impl ProjectionIndex {
       NodeCandidates::Kind(kind) => Ok(self.kind_nodes(*kind)),
       NodeCandidates::RequiredText(text) => Ok(self.nodes_containing_text(text)),
       NodeCandidates::RequiredSyntaxText(text) => Ok(self.nodes_containing_syntax_text(text)),
+      NodeCandidates::RequiredPrefix(prefix) => {
+        Ok(self.nodes_starting_with_token(prefix.as_bytes()))
+      }
       NodeCandidates::Inside {
         outer, traversal, ..
       } => self.descendants(&self.candidate_nodes(outer)?, (*traversal).into()),
@@ -3728,9 +3791,51 @@ fn strictly_sorted<T: Ord>(values: &[T]) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use ast_grep_core::matcher::RegexMatcher;
   use ast_grep_core::source::SgNode;
   use ast_grep_core::tree_sitter::LanguageExt;
   use ast_grep_language::TypeScript;
+
+  #[test]
+  fn required_prefix_projection_is_sound_for_anchored_regex() {
+    let source = "unsafe; unsafeThing; xunsafe; /* unsafe */ unsafe_other;";
+    let parsed = TypeScript.ast_grep(source);
+    let document = IndexedDoc::from_tree(
+      parsed.root().get_doc(),
+      crate::DocumentOrdinal::new(0),
+      ParseIdentity::new("typescript", [1; 32], [2; 32], [3; 32]),
+    )
+    .unwrap();
+    let mut builder = ProjectionBuilder::new(SnapshotId::new(1), 1, LanguageKey::new("typescript"));
+    builder.add_file_source(FileOrdinal::new(0), source);
+    builder
+      .add_document(FileOrdinal::new(0), &document)
+      .unwrap();
+    let projection = builder.finish().unwrap();
+
+    let indexed_ranges: Vec<_> = projection
+      .candidate_nodes(&NodeCandidates::RequiredPrefix("unsafe".into()))
+      .unwrap()
+      .iter()
+      .map(|coordinate| projection.node_range(coordinate).unwrap())
+      .collect();
+    let baseline_ranges: Vec<_> = parsed
+      .root()
+      .find_all(RegexMatcher::try_new("^unsafe").unwrap())
+      .map(|matched| {
+        let range = matched.range();
+        range.start as u32..range.end as u32
+      })
+      .collect();
+
+    assert!(
+      baseline_ranges
+        .iter()
+        .all(|range| indexed_ranges.contains(range))
+    );
+    let xunsafe = source.find("xunsafe").unwrap() as u32;
+    assert!(indexed_ranges.iter().all(|range| range.start != xunsafe));
+  }
 
   #[test]
   fn split_graph_and_text_blocks_round_trip_and_bind_by_hash() {

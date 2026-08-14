@@ -57,6 +57,8 @@ pub enum NodeCandidates {
   RequiredText(String),
   /// Nodes containing one exact syntax terminal required by a pattern.
   RequiredSyntaxText(String),
+  /// Nodes whose source may start with an indexed identifier prefix.
+  RequiredPrefix(String),
   /// Nodes having an exact source range.
   Range(CandidateRange),
   /// Nodes satisfying a sibling-position expression.
@@ -236,7 +238,7 @@ impl DocumentCandidates {
 impl NodeCandidates {
   fn requires_text_projection(&self) -> bool {
     match self {
-      Self::RequiredText(_) | Self::RequiredSyntaxText(_) => true,
+      Self::RequiredText(_) | Self::RequiredSyntaxText(_) | Self::RequiredPrefix(_) => true,
       Self::FromDocuments(documents) => documents.requires_text_projection(),
       Self::NthChild { of_rule, .. } => of_rule
         .as_deref()
@@ -269,6 +271,7 @@ impl NodeCandidates {
       | Self::Kind(_)
       | Self::RequiredText(_)
       | Self::RequiredSyntaxText(_)
+      | Self::RequiredPrefix(_)
       | Self::Range(_) => false,
     }
   }
@@ -294,6 +297,7 @@ impl NodeCandidates {
       | Self::Kind(_)
       | Self::RequiredText(_)
       | Self::RequiredSyntaxText(_)
+      | Self::RequiredPrefix(_)
       | Self::Range(_) => false,
     }
   }

@@ -91,9 +91,9 @@ fn top_level_parts(candidates: &NodeCandidates) -> Vec<&NodeCandidates> {
 fn projection_kind(candidates: &NodeCandidates) -> ProjectionKind {
   match candidates {
     NodeCandidates::Kind(_) => ProjectionKind::Kind,
-    NodeCandidates::RequiredText(_) | NodeCandidates::RequiredSyntaxText(_) => {
-      ProjectionKind::TextTrigram
-    }
+    NodeCandidates::RequiredText(_)
+    | NodeCandidates::RequiredSyntaxText(_)
+    | NodeCandidates::RequiredPrefix(_) => ProjectionKind::TextTrigram,
     NodeCandidates::FromDocuments(documents) if has_required_text(documents) => {
       ProjectionKind::TextTrigram
     }
